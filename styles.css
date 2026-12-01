@@ -5837,3 +5837,71 @@ body.tx-open { overflow: hidden; }
     width: min(560px, calc(100vw - 32px));
   }
 }
+
+/* ===================== v57 ===================== */
+/* OUT chip pill "FL 4": the forklift that just dropped (same name as the IN-door bubbles) */
+.crew-op-marker.is-pill .cm-fl { font-size: 0.75rem; font-weight: 850; }
+.crew-map-key > span.mk-wide { white-space: normal; flex-basis: 100%; }
+.mk-chip.mk-pill { border-radius: 999px; background: #2a6fd4; border: 2px solid #f0f4fa; color: #fff; font-size: 0.62rem; padding: 0 5px; }
+/* v57: gross (freight + assumed tare) runs the full width under the two tandems */
+.cts-cell.is-gross { grid-column: 1 / -1; }
+.trailer-weight-cell.is-gross { grid-column: 1 / -1; }
+/* v57 summary: 3 big numbers first, the rest under Details */
+.boss-sum-big { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 8px 0; }
+.boss-sum-big .bsb { border: 1px solid #3f8f62; background: #12301f; border-radius: 12px; padding: 8px; text-align: center; }
+.boss-sum-big .bsb.is-warn { border-color: #f0a030; background: #3a2c0c; }
+.boss-sum-big .bsb.is-bad { border-color: #e05050; background: #3a1414; }
+.boss-sum-big .bsb b { display: block; font-size: 1.9rem; line-height: 1.1; color: #e8fff0; }
+.boss-sum-big .bsb span { display: block; font-size: 0.8rem; color: #cfe6d8; line-height: 1.25; }
+.boss-sum-labor-line { margin: 4px 0 8px; font-weight: 750; color: #d6e6fa; }
+.boss-sum-details { margin: 8px 0; border: 1px solid #36507a; border-radius: 12px; padding: 6px 10px; background: #0f1a2c; }
+.boss-sum-details > summary { cursor: pointer; font-weight: 850; color: #ffd166; padding: 6px 0; min-height: 32px; }
+/* v57: "more below" sits in its own reserved row of the pinned button bar: never over text */
+.crew-tour-actions > .crew-tour-scrollcue {
+  position: static;
+  grid-column: 1 / -1;
+  order: 0;
+  justify-self: center;
+  margin: 0;
+  padding: 0 10px;
+  line-height: 18px;
+  height: 18px;
+  bottom: auto;
+}
+.crew-tour-actions > .crew-tour-scrollcue[hidden] { display: block; visibility: hidden; }
+/* v57 card: headline, one line of why, short list; the rest behind More */
+.crew-tour-stopshort { margin: 0 0 6px; font-size: 0.9rem; line-height: 1.35; color: #e8eef8; font-weight: 650; }
+.crew-tour-stopshort[hidden], .crew-tour-stoplist[hidden] { display: none; }
+.crew-tour-stoplist { margin: 0 0 6px; font-size: 0.85rem; line-height: 1.35; color: #dfe8f5; }
+.cts-since-h { font-weight: 850; color: #9ec2ff; }
+.cts-since { margin: 2px 0 0; padding-left: 18px; }
+.cts-since li { margin: 2px 0; }
+.crew-tour-more > summary { font-weight: 850; color: #ffd166; min-height: 36px; display: flex; align-items: center; cursor: pointer; }
+#crewTourMoreMoved > p { margin: 6px 0; }
+#crewTourMoreMoved .crew-tour-stopextra { display: block; }
+/* v57: OUT trailer switcher: city codes, 3 per row on a phone */
+@media (max-width: 899px) {
+  .crew-out-trailer-switcher { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+  .crew-out-trailer-switch { padding: 6px 4px; font-size: 0.8rem; white-space: nowrap; text-align: center; }
+}
+/* v57: wide screens show the big side view in the panel, so the card drops its tiny copy */
+.cts-sidenote { display: none; }
+@media (min-width: 900px) {
+  body:has(#crewOutTrailerPanel:not([hidden])) .crew-tour-bubble .msv { display: none; }
+  body:has(#crewOutTrailerPanel:not([hidden])) .crew-tour-bubble .cts-sidenote {
+    display: block; margin: 6px 0; font-size: 0.8rem; color: #cfe0f5; font-weight: 700;
+  }
+}
+/* v57 desktop: use the width outside the tour */
+@media (min-width: 900px) {
+  /* pre-tour Crew map: nothing in the right pane yet, so the map takes the full row, centered */
+  .crew-map-layout:not(:has(> #crewOpDetail:not([hidden]))) { display: block; }
+  .crew-map-layout:not(:has(> #crewOpDetail:not([hidden]))) > .crew-dock-map { max-width: 920px; margin: 0 auto; }
+}
+@media (min-width: 1200px) {
+  #viewEntry .hero-card,
+  #viewEntry .card { max-width: 900px; }
+}
+@media (min-width: 1500px) {
+  #app { max-width: 1440px; }
+}

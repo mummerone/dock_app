@@ -1,13 +1,13 @@
 /* Minimal offline cache for Dock App static assets */
-const CACHE = 'dock-app-v56';
+const CACHE = 'dock-app-v57';
 const ASSETS = [
   './',
   './index.html',
-  './styles.css?v=56',
-  './app.js?v=56',
-  './speech.js?v=56',
-  './storage.js?v=56',
-  './loadPlan.js?v=56',
+  './styles.css?v=57',
+  './app.js?v=57',
+  './speech.js?v=57',
+  './storage.js?v=57',
+  './loadPlan.js?v=57',
   './manifest.json',
   './icon.svg',
 ];

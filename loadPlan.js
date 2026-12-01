@@ -15,11 +15,12 @@
   'use strict';
 
   const DEMO_DESTINATIONS = [
-    'Salt Lake City',
-    'Denver',
-    'San Antonio',
-    'Missoula Montana',
-    'Rapid City South Dakota',
+    // v57: one format everywhere: "City, ST" (city codes on the map chips)
+    'Salt Lake City, UT',
+    'Denver, CO',
+    'San Antonio, TX',
+    'Missoula, MT',
+    'Rapid City, SD',
   ];
 
   /** Outbound stub trailer numbers keyed by destination index */
@@ -48,14 +49,21 @@
    * axle by where it sits (lever rule between front.atFt and rear.atFt).
    */
   const TRAILER_PROFILES = {
-    van48_single: {
-      id: 'van48_single',
-      name: '48 ft trailer',
+    /**
+     * v57 default: a real-world 48 ft van. The kingpin load rides on the
+     * tractor's drive tandem; the trailer's rear is a tandem. Limits are the
+     * US federal ones (34,000 lb per tandem, 80,000 lb gross). Axle-group and
+     * gross numbers are ESTIMATES: freight + an assumed typical tare.
+     * Planner freight room = limit − assumed tare on that axle group, so the
+     * planner checks exactly what the gauges show.
+     */
+    van48_tandem: {
+      id: 'van48_tandem',
+      name: '48 ft van',
       lengthFt: 48,
       sections: 12,
       sectionFt: 4,
       levels: ['A', 'B', 'C'],
-      /** section groups along the length (names used on every card) */
       zones: [
         { name: 'Nose', from: 1, to: 1 },
         { name: 'Front', from: 2, to: 4 },
@@ -63,26 +71,67 @@
         { name: 'Rear', from: 9, to: 11 },
         { name: 'Tail', from: 12, to: 12 },
       ],
-      front: { kind: 'kingpin', atFt: 3, capLb: 20000, label: 'Front (kingpin)', capWhy: 'demo limit, same as one axle' },
-      rear: { kind: 'single', atFt: 42, capLb: 20000, label: 'Rear axle (single)', capWhy: 'federal single-axle limit' },
-      /** estimated trailer (tare) weight per end; null = not counted: every weight is freight only */
-      tareLb: { front: null, rear: null },
+      front: {
+        kind: 'kingpin', atFt: 3, capLb: 34000,
+        label: 'Drive tandem', short: 'drive tandem', support: 'kingpin',
+        capWhy: 'federal tandem limit; the kingpin load rides on the tractor\'s drive tandem',
+      },
+      rear: {
+        kind: 'tandem', atFt: 42, capLb: 34000,
+        label: 'Rear tandem', short: 'rear tandem', support: 'rear tandem',
+        capWhy: 'federal tandem limit',
+      },
+      /** assumed typical tare (lb): tractor 19,000 (steer 11,000 + drives 8,000), trailer 14,000 (kingpin 6,000 + rear tandem 8,000) */
+      tare: { tractorLb: 19000, trailerLb: 14000, steerLb: 11000, tractorDrivesLb: 8000, trailerKingpinLb: 6000, trailerRearLb: 8000 },
+      /** assumed tare on each checked axle group: drive tandem 8,000 + 6,000; rear tandem 8,000 */
+      tareLb: { front: 14000, rear: 8000 },
+      tareTotalLb: 33000,
+      grossLimitLb: 80000,
+      freightOnly: false,
+      /** most freight one trailer may carry = 80,000 gross − 33,000 assumed tare */
+      freightLimitLb: 47000,
+      insideHeightIn: 110,
+      stackMaxIn: 100,
+      noseSections: [1],
+      tailSections: [12],
+      sectionMaxLb: 3200,
+      sectionTargetLb: 3000,
+      endLightMaxLb: 900,
+      deckPieceMaxLb: 1500,
+    },
+    /** v55/v56 model (kept for reference): kingpin 20,000 demo cap + single rear axle, freight only */
+    van48_single: {
+      id: 'van48_single',
+      name: '48 ft trailer',
+      lengthFt: 48,
+      sections: 12,
+      sectionFt: 4,
+      levels: ['A', 'B', 'C'],
+      zones: [
+        { name: 'Nose', from: 1, to: 1 },
+        { name: 'Front', from: 2, to: 4 },
+        { name: 'Middle', from: 5, to: 8 },
+        { name: 'Rear', from: 9, to: 11 },
+        { name: 'Tail', from: 12, to: 12 },
+      ],
+      front: { kind: 'kingpin', atFt: 3, capLb: 20000, label: 'Front (kingpin)', short: 'kingpin', support: 'kingpin', capWhy: 'demo limit, same as one axle' },
+      rear: { kind: 'single', atFt: 42, capLb: 20000, label: 'Rear axle (single)', short: 'rear axle', support: 'rear axle', capWhy: 'federal single-axle limit' },
+      tareLb: { front: 0, rear: 0 },
+      tareTotalLb: 0,
+      grossLimitLb: null,
       freightOnly: true,
-      /** most freight one trailer may carry in this demo = front cap + rear cap */
       freightLimitLb: 40000,
       insideHeightIn: 110,
       stackMaxIn: 100,
       noseSections: [1],
       tailSections: [12],
-      /** every 4 ft section, nose and tail included (company setting); planner aims for the target */
       sectionMaxLb: 3200,
       sectionTargetLb: 3000,
-      /** nose and tail take light pieces only */
       endLightMaxLb: 900,
       deckPieceMaxLb: 1500,
     },
   };
-  const TRAILER_PROFILE = TRAILER_PROFILES.van48_single;
+  const TRAILER_PROFILE = TRAILER_PROFILES.van48_tandem;
   const SECTIONS = TRAILER_PROFILE.sections;
 
   /** v55: the rule sentences, said ONE way everywhere (planner notes + app). */
@@ -95,7 +144,9 @@
     return {
       section: 'Every ' + p.sectionFt + ' ft section, nose and tail included: ' + lb(p.sectionMaxLb) + ' max (company setting).',
       ends: 'Nose and tail (sections ' + ends.join(' and ') + '): light pieces only, ' + lb(p.endLightMaxLb) + ' or less.',
-      supports: supports + (p.freightOnly ? ', freight only (trailer weight not counted).' : ', trailer weight included.'),
+      supports: p.freightOnly
+        ? supports + ', freight only (trailer weight not counted).'
+        : supports + ', gross ' + lb(p.grossLimitLb) + ': freight + assumed tare (tractor ' + lb(p.tare.tractorLb) + ', trailer ' + lb(p.tare.trailerLb) + ').',
     };
   }
   const RULE_TEXT = profileRuleText(TRAILER_PROFILE);
@@ -109,8 +160,10 @@
    * and the rear axle by where it sits (see axleRearShare), freight only.
    */
   // v55: all from TRAILER_PROFILE
-  const FRONT_CAP_LB = TRAILER_PROFILE.front.capLb;
-  const REAR_CAP_LB = TRAILER_PROFILE.rear.capLb;
+  // v57: freight room on each axle group = its limit − the assumed tare on it
+  // (drive tandem 34,000 − 14,000 = 20,000; rear tandem 34,000 − 8,000 = 26,000)
+  const FRONT_CAP_LB = TRAILER_PROFILE.front.capLb - (TRAILER_PROFILE.tareLb.front || 0);
+  const REAR_CAP_LB = TRAILER_PROFILE.rear.capLb - (TRAILER_PROFILE.tareLb.rear || 0);
   const PUP_AXLE_CAP_LB = Math.min(FRONT_CAP_LB, REAR_CAP_LB); // legacy helpers only
   const PUP_ZONE_MAX_LB = TRAILER_PROFILE.sectionMaxLb; // hard cap, every section
   const PUP_ZONE_SOFT_LB = TRAILER_PROFILE.sectionTargetLb; // prefer staying under
@@ -246,7 +299,7 @@
     { kind: 'half pallet', h: 40, w: 48, d: 20, weight: 320 },
     { kind: 'drum', h: 35, w: 23, d: 23, weight: 400 },
     { kind: 'drum', h: 30, w: 19, d: 19, weight: 240 },
-    { kind: 'tote', h: 46, w: 48, d: 40, weight: 1450 },
+    { kind: 'steel parts skid', h: 46, w: 48, d: 40, weight: 1450 }, // v57: was 'tote' (a 1,450 lb tote read wrong)
     { kind: 'gaylord', h: 44, w: 48, d: 40, weight: 520 },
     { kind: 'crate', h: 42, w: 36, d: 36, weight: 450 },
     { kind: 'pallet', h: 28, w: 48, d: 40, weight: 380 },
@@ -1134,7 +1187,8 @@
   //      real trailers are loaded.
   //   2. Nose (sec 1) and tail (sec 12): pieces ≤ 900 lb only. EVERY section
   //      (nose and tail included) stays ≤ 3,000 lb target (3,200 lb company max).
-  //   3. Front (kingpin) and rear axle ≤ 20,000 lb each, freight only; each
+  //   3. Drive tandem (kingpin load) and rear tandem ≤ 34,000 lb each with the
+  //      assumed tare (freight room 20,000 / 26,000 lb); each
   //      piece is split between them by position (axleRearShare).
   //   4. A deck piece needs a piece directly under it, must be no heavier than
   //      that piece, and no heavier than DECK_PIECE_MAX_LB.
@@ -1176,6 +1230,8 @@
     const r = axleRearShare(sec);
     if (ctx.axle.front + w * (1 - r) > FRONT_CAP_LB) return false;
     if (ctx.axle.rear + w * r > REAR_CAP_LB) return false;
+    // v57: estimated gross (freight + assumed tare) stays under the gross limit
+    if (TRAILER_PROFILE.grossLimitLb && ctx.axle.front + ctx.axle.rear + w > TRAILER_PROFILE.freightLimitLb) return false;
     let stackH = pieceHeight(e);
     if (lv === 'B' || lv === 'C') {
       const belowLevel = lv === 'B' ? 'A' : 'B';

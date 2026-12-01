@@ -2675,6 +2675,8 @@
   }
   /** Sample shift start: 6:00 PM. */
   const CREW_SAMPLE_START_MIN = 18 * 60;
+  /** v57: moves in the boss demo's fixed sample (seed 53217); the walk test checks the tour says the same */
+  const BOSS_DEMO_MOVES = 100;
   /** Minutes of slack before each OUT trailer's sample departure (by door order). */
   const CREW_DEPART_SLACK_MIN = [30, 22, 10, 35, 18, 25, 25, 25];
   /** Less than this many minutes to spare = "tight". */
@@ -2702,7 +2704,11 @@
   function crewOpStatus(a) {
     if (!a) return 'waiting';
     if (a.move) return 'pulling';
-    if (a.justDone) return 'dropping';
+    // v57: a forklift that just dropped counts as working ONLY when its next
+    // trip is already worked out (a.nextPlan, shown as "FL n next" or staying
+    // on this trailer). With no next trip it is Waiting (or Done) on this very
+    // card: status line, map and card alike (no one-move lag).
+    if (a.justDone && a.nextPlan) return 'dropping';
     if (!crewDemo.queue.length) return 'done';
     return 'waiting';
   }
@@ -2883,7 +2889,8 @@
     take('heavy', (x) => x.level === 'A' && x.section >= 2 && x.section <= 11 && !x.noStack && x.weight > PUP_END_LIGHT_MAX_LB_UI);
     // v56: one waiting moment, with its real reason (replaces the old "OUT 25 fully loaded" stop)
     take('wait', (x) => x.waiting > 0);
-    take('crew', (x) => x.workingDoors >= Math.min(5, Object.keys(departures || {}).length || 5));
+    // v57: 'all busy' only when every forklift is working on this card (none waiting)
+    take('crew', (x) => x.workingDoors >= Math.min(5, Object.keys(departures || {}).length || 5) && x.working >= Math.min(5, Object.keys(departures || {}).length || 5));
     const stack =
       take('stack', (x) => x.level === 'C' && Number.isFinite(x.belowW) && x.belowW >= x.weight) ||
       take('stack', (x) => x.level === 'B' && Number.isFinite(x.belowW) && x.belowW >= x.weight) ||
@@ -2934,21 +2941,24 @@
   function crewSupportPhrase(s) {
     const lvName = s.level === 'A' ? 'the Floor' : s.level === 'B' ? 'Deck 2' : 'Deck 3';
     const kind = String(s.piece.kind || 'piece').replace(/^fragile.*/, 'fragile piece');
-    return 'the ' + fmtLb(s.piece.weight) + ' ' + kind + ' on ' + lvName + ' (' + (s.preloaded ? 'loaded earlier in the shift' : s.seq ? 'loaded at move ' + s.seq : 'on board') + ')';
+    // v57: reads fine without having seen that move
+    return 'the ' + fmtLb(s.piece.weight) + ' ' + kind + ' on ' + lvName + ' (' + (s.preloaded ? 'loaded by the earlier shift' : s.seq ? 'loaded earlier this run, at move ' + s.seq : 'already on board') + ')';
   }
 
   /**
    * v56: which forklifts changed trailers since the last stop, and why: the
    * same reason the card gave when it happened (built once, at that move).
    */
-  function crewChangesSinceText(fromSeq, toSeq, snap) {
-    if (!snap) return '';
+  function crewChangesSince(fromSeq, toSeq, snap) {
+    if (!snap) return [];
     const now = {};
     crewDemo.active.forEach((a) => {
+      const st = crewOpStatus(a);
+      if (st === 'waiting' || st === 'done') return;
       const m = a.move || a.justDone;
       if (m) now[a.operator] = String(m.toDoor || '');
     });
-    const bits = [];
+    const rows = [];
     Object.keys(now).sort().forEach((op) => {
       const before = snap[op];
       if (!before || before === now[op]) return;
@@ -2956,14 +2966,48 @@
       const r = recs[recs.length - 1];
       let why = '';
       if (r && r.why) why = r.why.kind === 'free' ? r.why.text : crewBlockText(r.why, true);
-      bits.push(crewOpLabel(op) + ': OUT ' + before + ' → OUT ' + now[op] + (r ? ' (after move ' + r.at + (why ? ': ' + why : '') + ')' : ''));
+      rows.push({
+        op: Number(op),
+        text: crewOpLabel(op) + ': OUT ' + before + ' → OUT ' + now[op] +
+          (r ? (why ? ', because ' + why + ' (move ' + r.at + ')' : ' (after move ' + r.at + ')') : '') + '.',
+      });
     });
-    if (!bits.length) return 'Since the last stop every forklift kept its trailer.';
-    const shown = bits.slice(0, 3);
-    return 'Since the last stop: ' + shown.join('; ') + (bits.length > 3 ? '; and ' + (bits.length - 3) + ' more' : '') + '.';
+    return rows;
   }
 
-  /** Title + extra line for a quick-tour stop, from the live state of that card. */
+  /** v56/v57: one plain sentence (kept for any caller that wants text) */
+  function crewChangesSinceText(fromSeq, toSeq, snap) {
+    const rows = crewChangesSince(fromSeq, toSeq, snap);
+    if (!rows.length) return 'Since the last stop every forklift kept its trailer.';
+    return 'Since the last stop: ' + rows.map((r) => r.text).join(' ');
+  }
+
+  /** v57: what sets a trailer's finish time: its moves × minutes each, one forklift at a time, from the shift start. */
+  function crewFinishDriversText(d) {
+    const done = ((crewDemo.fullRun && crewDemo.fullRun.doorDoneAt) || {})[d];
+    if (!Number.isFinite(done)) return '';
+    const moves = (crewDemo.allMoves || []).filter((m) => String(m.toDoor || '') === String(d));
+    if (!moves.length) return '';
+    const work = moves.reduce((a, m) => a + moveDurationMin(m), 0);
+    const start = Number(crewDemo.startMin) || CREW_SAMPLE_START_MIN;
+    const doneMin = Math.ceil(Number(done) - 1e-6);
+    const elapsed = doneMin - start;
+    const gap = Math.max(0, elapsed - work);
+    const each = (work / moves.length).toFixed(1).replace(/\.0$/, '');
+    return (
+      'What sets ' + formatDoneClock(done) + ': OUT ' + d + ' gets ' + moves.length + ' pieces this run at about ' + each + ' min each (handling + travel) = ' + work +
+      ' min of forklift work, one forklift at a time (never two in one trailer). Loading starts at ' + formatClock(start) + ' (sample shift start)' +
+      (gap ? '; for ' + gap + ' of those minutes no forklift was on it (each was busy on another trailer or blocked)' : '') +
+      '. ' + formatClock(start) + ' + ' + elapsed + ' min = ' + formatDoneClock(done) + '.'
+    );
+  }
+
+  /**
+   * Quick-tour stop text, from the live state of that card.
+   * v57: title = headline, short = ONE line of why (always visible),
+   * listHtml = a short list shown under it (Stop 5: who changed trailers),
+   * extra / extraHtml = the longer explanation (behind "More").
+   */
   function quickStopText(stop, ev) {
     const m = (ev && ev.move) || {};
     const d = String(m.toDoor || '');
@@ -2971,23 +3015,41 @@
     const ops = crewDemo.active.length || CREW_DEMO_TARGET_OPS;
     switch (stop.key) {
       case 'intro':
-        return { title: 'The dock: ' + ops + ' forklifts, ' + outN + ' outbound trailers', extra: crewMoveTimeRuleText() };
+        return {
+          title: 'The dock: ' + ops + ' forklifts, ' + outN + ' outbound trailers',
+          short: 'Cross-dock: inbound doors IN 1–5 (top of the map) face outbound Doors 21–25 (bottom) across the dock floor.',
+          extra: crewMoveTimeRuleText(),
+        };
       case 'first':
-        return { title: 'First move: from an inbound door into an exact slot', extra: 'Every piece gets an exact slot: section (1 = nose … 12 = tail), level (Floor, Deck 2, Deck 3) and side.' };
+        return {
+          title: 'First move: from an inbound door into an exact slot',
+          short: 'Every piece gets an exact slot: section (1 = nose … 12 = tail), level (Floor, Deck 2, Deck 3) and side (Left, Center, Right).',
+          extra: '',
+        };
       case 'heavy':
-        return { title: 'Heavy piece (over ' + fmtLb(PUP_END_LIGHT_MAX_LB_UI) + '): on the floor, weight shared by ' + TP.front.kind + ' and rear axle', extra: 'Heavy = over ' + fmtLb(PUP_END_LIGHT_MAX_LB_UI) + ': floor only, never in the 4 ft nose or tail. Its weight splits between the ' + TP.front.kind + ' (' + TP.front.atFt + ' ft) and the rear axle (' + TP.rear.atFt + ' ft) by where it sits: the closer to the rear axle, the more it carries.', extraHtml: ' <span class="only-wide">▲ marks both in the side view below.</span><span class="only-phone">Tap ⤢ Side view: ▲ marks both.</span>' };
+        return {
+          title: 'Heavy piece (over ' + fmtLb(PUP_END_LIGHT_MAX_LB_UI) + '): on the floor, weight shared by the ' + FRONT_SHORT + ' and ' + REAR_SHORT,
+          short: 'Over ' + fmtLb(PUP_END_LIGHT_MAX_LB_UI) + ' = floor only, never in the 4 ft nose or tail.',
+          extra: 'Its weight splits between the ' + TP.front.kind + ' (' + TP.front.atFt + ' ft' + (TARE_FRONT_LB ? ', carried by the tractor\'s drive tandem' : '') + ') and the ' + REAR_SHORT + ' (' + TP.rear.atFt + ' ft) by where it sits: the closer to the ' + REAR_SHORT + ', the more it carries.',
+          extraHtml: ' <span class="only-wide">▲ marks both in the side view below.</span><span class="only-phone">Tap ⤢ Side view: ▲ marks both.</span>',
+        };
       case 'crew': {
         // v54: the heading matches the picture: who is at an inbound door, who just dropped
         const pulling = crewDemo.active.filter((a) => crewOpStatus(a) === 'pulling').length;
         const dropping = crewDemo.active.filter((a) => crewOpStatus(a) === 'dropping');
         const where = dropping.length
-          ? crewOpLabel(dropping[0].operator) + ' just dropped at OUT ' + (dropping[0].justDone.toDoor || '?') + '; the other ' + pulling + ' are picking up at inbound doors. '
-          : 'All ' + pulling + ' are picking up at inbound doors. ';
+          ? crewOpLabel(dropping[0].operator) + ' just dropped at OUT ' + (dropping[0].justDone.toDoor || '?') + ' and already has its next trip; the other ' + pulling + ' are picking up at inbound doors.'
+          : 'All ' + pulling + ' are picking up at inbound doors.';
         const prevStop = crewTour.stopSnap || null;
-        const changes = prevStop ? crewChangesSinceText(prevStop.seq, ev.seq, prevStop.map) : '';
+        const rows = prevStop ? crewChangesSince(prevStop.seq, ev.seq, prevStop.map) : [];
+        const listHtml = rows.length
+          ? '<div class="cts-since-h">Since the last stop:</div><ul class="cts-since">' + rows.map((r) => '<li>' + escapeHtml(r.text) + '</li>').join('') + '</ul>'
+          : '<div class="cts-since-h">Since the last stop every forklift kept its trailer.</div>';
         return {
           title: 'All ' + ops + ' forklifts busy at once, each loading a different OUT trailer',
-          extra: where + 'One forklift per trailer at a time (two would block the doorway); at most 2 per inbound door.' + (changes ? ' ' + changes : ''),
+          short: 'One forklift per trailer at a time (two would block the doorway); at most 2 per inbound door.',
+          listHtml,
+          extra: where,
         };
       }
       case 'stack': {
@@ -2998,11 +3060,12 @@
         const stackTxt = chain.length
           ? 'This ' + fmtLb(m.weight) + ' ' + kind + ' on ' + lvName + ' (sec ' + p.section + ', ' + lateralName(p.lateral) + ') sits on ' +
             chain.map(crewSupportPhrase).join(', which sits on ') + '. ' +
-            (chain.length > 1 ? 'Both are' : 'It is') + ' on board before this piece goes in: a deck piece never goes in before the piece under it. '
+            (chain.length > 1 ? 'Both are' : 'It is') + ' on board before this piece goes in. '
           : '';
         return {
           title: 'A deck stack: lighter piece on a heavier one',
-          extra: stackTxt + 'Deck rule: Deck 2 and 3 sit on load bars. A deck piece is ' + fmtLb(DECK_PIECE_MAX_LB_UI) + ' or less, never heavier than the piece under it; stack under 100 in.',
+          short: 'A deck piece goes in only after the piece under it is on board, and is never heavier than it.',
+          extra: stackTxt + 'Deck rule: Deck 2 and 3 sit on load bars. A deck piece is ' + fmtLb(DECK_PIECE_MAX_LB_UI) + ' or less, never heavier than the piece under it; stack under ' + TP.stackMaxIn + ' in.',
           extraHtml:
             ' <span class="only-wide">The stack is highlighted in the side view below.</span>' +
             '<span class="only-phone">Tap ⤢ Side view to see the stack highlighted.</span>',
@@ -3013,41 +3076,54 @@
         const names = crewNamesAnd(w.map((a) => a.operator));
         return {
           title: names + (w.length === 1 ? ' has' : ' have') + ' to wait: every trailer with work left is blocked right now',
+          short: 'Two rules block them: one forklift per trailer at a time, and at most 2 forklifts per inbound door.',
+          // v57: the real reason, up top (same text as the status note, from the state the map shows)
+          listHtml: w.length
+            ? '<ul class="cts-since">' +
+              Array.from(new Set(w.map((a) => crewWaitReason(a.operator)))).map((r) => {
+                const who = w.filter((a) => crewWaitReason(a.operator) === r).map((a) => a.operator);
+                return '<li><b>' + escapeHtml(crewNamesAnd(who)) + ':</b> ' + escapeHtml(r.charAt(0).toUpperCase() + r.slice(1)) + '</li>';
+              }).join('') +
+              '</ul>'
+            : '',
           extra:
-            'The two forklift rules: one forklift per trailer at a time, and at most 2 forklifts pulling from one inbound door. ' +
-            'When every trailer with work left is blocked by one of them, a free forklift waits (the reason is below, and the map shows it under "Waiting"). ' +
-            'Waiting time is part of the forklift labor hours on the summary.',
+            'When every trailer with work left is blocked by one of those rules, a free forklift waits; the map shows it under "Waiting". ' +
+            'Waiting time is part of the forklift labor hours on the summary (a waiting forklift is still paid).',
         };
       }
       case 'fragile':
-        return { title: 'Fragile piece: floor only, nothing stacked on top', extra: 'Fragile rule: floor only, and nothing is ever stacked on top of it.' };
+        return { title: 'Fragile piece: floor only, nothing stacked on top', short: 'Fragile rule: floor only, and nothing is ever stacked on top of it.', extra: '' };
       case 'tight': {
         const dep = (crewDemo.departures || {})[d];
         const done = ((crewDemo.fullRun && crewDemo.fullRun.doorDoneAt) || {})[d];
         const spare = Number.isFinite(dep) && Number.isFinite(done) ? crewSpareMin(dep, done) : null;
+        const onTime = spare != null && spare >= 0 && Number.isFinite(done);
         return {
           title: spare != null && spare >= 0 ? 'A tight departure: OUT ' + d + ' (still on time)' : 'A late departure: OUT ' + d,
-          extra:
-            spare != null && spare >= 0 && Number.isFinite(done)
-              ? 'Tight = on time, but under ' + CREW_TIGHT_MARGIN_MIN + ' min to spare. OUT ' + d + ': done ' + formatDoneClock(done) +
-                ', leaves ' + formatClock(dep) + ' (' + spare + ' min spare). If anything slips, hold it a few minutes or start loading it earlier next shift. ' +
-                'Another forklift won\'t help: one per trailer at a time.'
-              : 'Tight = under ' + CREW_TIGHT_MARGIN_MIN + ' min to spare. ' + tightAdvice(spare),
+          short: onTime
+            ? 'Done ' + formatDoneClock(done) + ', leaves ' + formatClock(dep) + ': on time with only ' + spare + ' min to spare (tight = under ' + CREW_TIGHT_MARGIN_MIN + ' min).'
+            : 'Tight = under ' + CREW_TIGHT_MARGIN_MIN + ' min to spare.',
+          extra: onTime
+            ? crewFinishDriversText(d) + ' If anything slips, hold it a few minutes or start loading it earlier next shift. Another forklift won\'t help: one per trailer at a time.'
+            : tightAdvice(spare),
         };
       }
       case 'finished':
-        return { title: 'OUT ' + d + ' is fully loaded: every piece on board', extra: '' };
+        return { title: 'OUT ' + d + ' is fully loaded: every piece on board', short: '', extra: '' };
       case 'done': {
         const legal = crewAllTrailersLegal();
         return {
-          title: 'Dock done: all ' + outN + ' trailers loaded' + (legal ? ', within every weight limit (' + FREIGHT_ONLY + ')' : ''),
-          extra: legal
-            ? TP.front.label + ' and ' + TP.rear.label.toLowerCase() + ' under ' + lbTxt(Math.min(TP.front.capLb, TP.rear.capLb)) + ', every 4 ft section under ' + lbTxt(TP.sectionMaxLb) + ' (' + FREIGHT_ONLY + '). Continue for the summary.'
+          title: 'Dock done: all ' + outN + ' trailers loaded' + (legal ? ', within every weight limit' : ''),
+          short: legal
+            ? (GROSS_LIMIT_LB
+              ? TP.front.label + ' and ' + TP.rear.label.toLowerCase() + ' under ' + lbTxt(Math.min(TP.front.capLb, TP.rear.capLb)) + ', gross under ' + lbTxt(GROSS_LIMIT_LB) + ' (' + FREIGHT_ONLY + '), every 4 ft section under ' + lbTxt(TP.sectionMaxLb) + '. Continue for the summary.'
+              : TP.front.label + ' and ' + TP.rear.label.toLowerCase() + ' under ' + lbTxt(Math.min(TP.front.capLb, TP.rear.capLb)) + ', every 4 ft section under ' + lbTxt(TP.sectionMaxLb) + ' (' + FREIGHT_ONLY + '). Continue for the summary.')
             : 'A trailer is over a limit: see the summary.',
+          extra: '',
         };
       }
       default:
-        return { title: '', extra: '' };
+        return { title: '', short: '', extra: '' };
     }
   }
 
@@ -3078,7 +3154,7 @@
       const pieces = piecesForOutboundTrailer(L.trailerNumber);
       if (!pieces.length) return true;
       const w = computePupAxleWeights(pieces);
-      return !(w.frontOver || w.rearOver || w.noseOver || w.tailOver || w.sectionOver);
+      return !(w.frontOver || w.rearOver || w.grossOver || w.noseOver || w.tailOver || w.sectionOver);
     });
   }
 
@@ -3087,20 +3163,42 @@
     return Boolean(ev && mode.isStop(ev, crewDemo));
   }
 
-  /** v52: ignore taps that land within this many ms of a card appearing (double-tap guard). */
-  const CREW_TOUR_TAP_GUARD_MS = 400;
+  /** v52: ignore taps that land within this many ms of a card appearing (double-tap guard).
+   * v57: 400 -> 150 ms. The second tap of a fast double tap comes well under 150 ms after the
+   * first, so it is still caught; any separate tap after that always advances (a quick tap on
+   * the Move 1 card right after Start was being dropped at 250 ms). */
+  const CREW_TOUR_TAP_GUARD_MS = 150;
+  /** v57: Skip / Skip to summary ignore taps on the exact spot Continue was, this long after Continue. */
+  const CREW_TOUR_SPILL_MS = 400;
+  /** v57: after a tap finishes the tour, a 2nd tap on the same spot this soon is swallowed, so it
+   * cannot land on the summary underneath (at 1280 that spot is "Exit demo"). */
+  const CREW_TOUR_GHOST_MS = 500;
 
   /**
    * v53: the 400 ms double-tap guard applies ONLY to Continue right after a
    * move card appears. The intro's Start, Skip to summary and Exit always take
    * the first tap (re-entry is still blocked).
    */
-  function crewTourTapAllowed(timeGuard) {
+  /**
+   * v57: when the finger actually touched (the event's own time stamp), not when the
+   * page got round to handling it. At 1280 a card can take ~100-200 ms to draw, so the
+   * 2nd tap of a double tap waits in line and would look "late" by the clock.
+   */
+  function crewTourEventTime(ev) {
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const t = ev && Number(ev.timeStamp);
+    // old browsers used a wall-clock time stamp: fall back to "now"
+    if (Number.isFinite(t) && t > 0 && t <= now + 50 && now - t < 5000) return t;
+    return now;
+  }
+
+  function crewTourTapAllowed(timeGuard, tapTime) {
     if (crewTour.handling) return false;
     if (!timeGuard) return true;
     // v55: the first tap always counts (even while the move is still playing);
-    // only a second tap within 400 ms of the previous ACCEPTED tap is ignored
-    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    // only a second tap within 150 ms (v57) of the previous ACCEPTED tap is ignored.
+    // (Not the click's tap count: phones count two separate taps 300 ms apart as a double tap.)
+    const now = Number.isFinite(tapTime) ? tapTime : typeof performance !== 'undefined' ? performance.now() : Date.now();
     return now - (Number(crewTour.lastAcceptedAt) || -1e9) >= CREW_TOUR_TAP_GUARD_MS;
   }
 
@@ -3112,15 +3210,37 @@
   function crewTourSpilloverTap(ev) {
     const r = crewTour.lastContRect;
     if (!r || !ev || !Number.isFinite(ev.clientX)) return false;
-    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    if (now - (Number(crewTour.lastContAt) || 0) >= CREW_TOUR_TAP_GUARD_MS) return false;
+    const now = crewTourEventTime(ev);
+    if (now - (Number(crewTour.lastContAt) || 0) >= CREW_TOUR_SPILL_MS) return false;
     return ev.clientX >= r.left && ev.clientX <= r.right && ev.clientY >= r.top && ev.clientY <= r.bottom;
   }
 
+  /** v57: remember where a tour button was tapped (for the ghost-tap shield after the tour ends). */
+  function crewTourNoteTap(btn) {
+    try {
+      crewTour.tapRect = btn ? btn.getBoundingClientRect() : null;
+    } catch (e) {
+      crewTour.tapRect = null;
+    }
+  }
+
+  /** v57: true for the 2nd tap of a double tap that finished the tour (same spot, under 500 ms). */
+  function crewTourGhostTap(ev) {
+    const r = crewTour.ghostRect;
+    if (!r || !ev || !Number.isFinite(ev.clientX)) return false;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (now >= (Number(crewTour.ghostUntil) || 0)) {
+      crewTour.ghostRect = null;
+      return false;
+    }
+    const pad = 16;
+    return ev.clientX >= r.left - pad && ev.clientX <= r.right + pad && ev.clientY >= r.top - pad && ev.clientY <= r.bottom + pad;
+  }
+
   /** Run a tour button action once, guarded against double taps and re-entry. */
-  function crewTourGuardedAction(fn, timeGuard) {
-    if (!crewTourTapAllowed(timeGuard)) return;
-    if (timeGuard) crewTour.lastAcceptedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  function crewTourGuardedAction(fn, timeGuard, tapTime) {
+    if (!crewTourTapAllowed(timeGuard, tapTime)) return;
+    if (timeGuard) crewTour.lastAcceptedAt = Number.isFinite(tapTime) ? tapTime : typeof performance !== 'undefined' ? performance.now() : Date.now();
     crewTour.handling = true;
     try {
       fn();
@@ -3296,6 +3416,8 @@
       '<div class="crew-tour-arrow" id="crewTourArrow" aria-hidden="true"></div>' +
       '<div class="crew-tour-counter" id="crewTourCounter">Move 1 of 1</div>' +
       '<p class="crew-tour-stoptitle" id="crewTourStopTitle" hidden></p>' +
+      '<p class="crew-tour-stopshort" id="crewTourStopShort" hidden></p>' +
+      '<div class="crew-tour-stoplist" id="crewTourStopList" hidden></div>' +
       '<p class="crew-tour-stopextra" id="crewTourStopExtra" hidden></p>' +
       '<div class="crew-tour-trailer" id="crewTourTrailer" aria-live="polite"></div>' +
       '<div class="crew-tour-status" id="crewTourStatus"></div>' +
@@ -3304,9 +3426,10 @@
       '<p class="crew-tour-why" id="crewTourWhy"></p>' +
       '<p class="crew-tour-note" id="crewTourNote" hidden></p>' +
       '<div class="crew-tour-rules" id="crewTourRules" hidden></div>' +
-      '<details class="crew-tour-more" id="crewTourMore" hidden><summary>More: all rules, timing and sample data</summary><div id="crewTourMoreBody"></div></details>' +
-      '<div class="crew-tour-scrollcue" id="crewTourScrollCue" aria-hidden="true" hidden>more below ↓</div>' +
+      '<details class="crew-tour-more" id="crewTourMore" hidden><summary id="crewTourMoreSum">More about the rules, the map and the times</summary><div id="crewTourMoreMoved"></div><div id="crewTourMoreBody"></div></details>' +
+      // v57: the "more below" cue lives in the pinned button bar (its own reserved row), so it never covers text
       '<div class="crew-tour-actions">' +
+      '<div class="crew-tour-scrollcue" id="crewTourScrollCue" aria-hidden="true" hidden>more below ↓ scroll the card</div>' +
       '<button type="button" id="crewTourSkipBtn" class="btn muted-btn crew-tour-skip">Play without stops</button>' +
       '<button type="button" id="crewTourSummaryBtn" class="btn muted-btn crew-tour-tosummary">Skip to summary</button>' +
       '<button type="button" id="crewTourContinueBtn" class="btn accept-btn crew-tour-continue">Continue</button>' +
@@ -3331,7 +3454,11 @@
     crewTour.scrollCue = root.querySelector('#crewTourScrollCue');
     if (crewTour.bubble) crewTour.bubble.addEventListener('scroll', () => updateCrewTourScrollCue(), { passive: true });
     crewTour.stopTitleEl = root.querySelector('#crewTourStopTitle');
+    crewTour.stopShortEl = root.querySelector('#crewTourStopShort');
+    crewTour.stopListEl = root.querySelector('#crewTourStopList');
     crewTour.stopExtraEl = root.querySelector('#crewTourStopExtra');
+    crewTour.moreMovedEl = root.querySelector('#crewTourMoreMoved');
+    crewTour.moreSumEl = root.querySelector('#crewTourMoreSum');
     crewTour.textEl = crewTour.leadEl;
     // v52 Quick tour: slim bar while the moves between stops play on the map
     const fast = document.createElement('div');
@@ -3364,6 +3491,7 @@
       ev.preventDefault();
       ev.stopPropagation();
       if (crewTourSpilloverTap(ev)) return;
+      crewTourNoteTap(toSummary);
       crewTourGuardedAction(onCrewTourSkipToSummary);
     });
     const cont = root.querySelector('#crewTourContinueBtn');
@@ -3374,16 +3502,18 @@
       ev.stopPropagation();
       try {
         crewTour.lastContRect = cont.getBoundingClientRect();
-        crewTour.lastContAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        crewTour.lastContAt = crewTourEventTime(ev);
       } catch (e) {
         crewTour.lastContRect = null;
       }
-      crewTourGuardedAction(onCrewTourContinue, true);
+      crewTourNoteTap(cont);
+      crewTourGuardedAction(onCrewTourContinue, true, crewTourEventTime(ev));
     });
     if (skip) skip.addEventListener('click', (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
       if (crewTourSpilloverTap(ev)) return;
+      crewTourNoteTap(skip);
       crewTourGuardedAction(onCrewTourSkip);
     });
     // v52: a tap never falls through the card to the page underneath
@@ -3411,8 +3541,36 @@
     }
     if (!crewTour.repositionBound) {
       crewTour.repositionBound = true;
+      // v57: ghost-tap shield. A fast double tap on "Continue to summary" closed the card with the
+      // 1st tap; the 2nd landed on the summary under it (at 1280: "Exit demo") and threw it away.
+      ['click', 'pointerup', 'touchend'].forEach((type) => {
+        window.addEventListener(
+          type,
+          (ev) => {
+            let pt = ev;
+            if (type === 'touchend') pt = ev.changedTouches && ev.changedTouches[0];
+            if (!crewTourGhostTap(pt)) return;
+            if (type === 'click') ev.preventDefault();
+            ev.stopImmediatePropagation();
+          },
+          true
+        );
+      });
+      // v57: crossing phone <-> wide re-scrolls so the lit doors are in view (same card, nothing reset)
+      let lastWide = crewTourIsWide();
+      let resizeT = 0;
       window.addEventListener('resize', () => {
-        if (crewTour.active) positionCrewTourBubble({ skipScroll: true });
+        if (!crewTour.active) return;
+        const wideNow = crewTourIsWide();
+        const crossed = wideNow !== lastWide;
+        lastWide = wideNow;
+        positionCrewTourBubble({ skipScroll: true });
+        if (crossed) {
+          clearTimeout(resizeT);
+          resizeT = setTimeout(() => {
+            if (crewTour.active) positionCrewTourBubble();
+          }, 120);
+        }
       });
       window.addEventListener(
         'scroll',
@@ -3447,9 +3605,9 @@
     (typeof DockLoadPlan !== 'undefined' && DockLoadPlan.TRAILER_PROFILE) || {
       name: '48 ft trailer', lengthFt: 48, sections: 12, sectionFt: 4,
       zones: [{ name: 'Nose', from: 1, to: 1 }, { name: 'Front', from: 2, to: 4 }, { name: 'Middle', from: 5, to: 8 }, { name: 'Rear', from: 9, to: 11 }, { name: 'Tail', from: 12, to: 12 }],
-      front: { kind: 'kingpin', atFt: 3, capLb: 20000, label: 'Front (kingpin)', capWhy: 'demo limit, same as one axle' },
-      rear: { kind: 'single', atFt: 42, capLb: 20000, label: 'Rear axle (single)', capWhy: 'federal single-axle limit' },
-      tareLb: { front: null, rear: null }, freightOnly: true, freightLimitLb: 40000, insideHeightIn: 110, stackMaxIn: 100,
+      front: { kind: 'kingpin', atFt: 3, capLb: 34000, label: 'Drive tandem', short: 'drive tandem', support: 'kingpin', capWhy: 'federal tandem limit' },
+      rear: { kind: 'tandem', atFt: 42, capLb: 34000, label: 'Rear tandem', short: 'rear tandem', support: 'rear tandem', capWhy: 'federal tandem limit' },
+      tare: { tractorLb: 19000, trailerLb: 14000 }, tareLb: { front: 14000, rear: 8000 }, tareTotalLb: 33000, grossLimitLb: 80000, freightOnly: false, freightLimitLb: 47000, insideHeightIn: 110, stackMaxIn: 100,
       noseSections: [1], tailSections: [12], sectionMaxLb: 3200, sectionTargetLb: 3000, endLightMaxLb: 900, deckPieceMaxLb: 1500,
     };
   const TP_SECTIONS = TP.sections;
@@ -3459,10 +3617,22 @@
       : {
         section: 'Every 4 ft section, nose and tail included: 3,200 lb max (company setting).',
         ends: 'Nose and tail (sections 1 and 12): light pieces only, 900 lb or less.',
-        supports: 'Front (kingpin) 20,000 lb and rear axle (single) 20,000 lb, freight only (trailer weight not counted).',
+        supports: 'Drive tandem 34,000 lb and rear tandem 34,000 lb, gross 80,000 lb: freight + assumed tare (tractor 19,000 lb, trailer 14,000 lb).',
       };
-  /** "freight only" goes right next to every ✓ legal claim */
-  const FREIGHT_ONLY = TP.freightOnly ? 'freight only' : 'trailer weight included';
+  /** "freight only" (v55 model) or "freight + assumed tare" (v57 model) goes right next to every ✓ legal claim */
+  const FREIGHT_ONLY = TP.freightOnly ? 'freight only' : 'freight + assumed tare';
+  /** v57: the assumed tare on each checked axle group and in the gross (0 in a freight-only profile) */
+  const TARE_FRONT_LB = (TP.tareLb && Number(TP.tareLb.front)) || 0;
+  const TARE_REAR_LB = (TP.tareLb && Number(TP.tareLb.rear)) || 0;
+  const TARE_TOTAL_LB = Number(TP.tareTotalLb) || 0;
+  const GROSS_LIMIT_LB = Number(TP.grossLimitLb) || 0;
+  /** estimated axle-group / gross weight = freight + assumed tare (what the gauges compare with the limits) */
+  function estFrontLb(freightFront) { return (Number(freightFront) || 0) + TARE_FRONT_LB; }
+  function estRearLb(freightRear) { return (Number(freightRear) || 0) + TARE_REAR_LB; }
+  function estGrossLb(freightTotal) { return (Number(freightTotal) || 0) + TARE_TOTAL_LB; }
+  /** short names: "drive tandem" / "rear tandem" (v55 model: "kingpin" / "rear axle") */
+  const FRONT_SHORT = TP.front.short || TP.front.kind;
+  const REAR_SHORT = TP.rear.short || 'rear axle';
   function lbTxt(n) {
     return Math.round(Number(n) || 0).toLocaleString('en-US') + ' lb';
   }
@@ -3477,23 +3647,33 @@
   const AXLE_BALANCE_RATIO = 1.25;
 
   /** v54: the demo's equipment, said the same way everywhere weights appear. */
-  // v55: all built from the trailer profile (TP)
-  const EQUIP_SHORT = TP.name + ' · ' + TP.front.kind + ' + ' + TP.rear.kind + ' rear axle · ' + FREIGHT_ONLY;
-  const EQUIP_LONG =
-    'Demo trailer: ' + TP.lengthFt + ' ft long, ' + TP.sections + ' sections of ' + TP.sectionFt + ' ft. ' +
-    'Front support: ' + TP.front.kind + ' at ' + TP.front.atFt + ' ft from the nose (' + lbTxt(TP.front.capLb) + ', ' + TP.front.capWhy + '). ' +
-    'Rear: one ' + TP.rear.kind + ' axle at ' + TP.rear.atFt + ' ft (' + lbTxt(TP.rear.capLb) + ', the ' + TP.rear.capWhy + '; a tandem would allow 34,000 lb). ' +
-    (TP.freightOnly
-      ? 'Weights are freight only: the trailer\'s own weight is not counted, so these are freight checks, not a scale ticket. '
-      : 'Weights include an estimated trailer weight per end. ') +
-    'Other trailer types (28 ft pups, 53 ft, tandems) become a setting in the real version.';
-  const WEIGHT_BASIS_TEXT =
-    'Weight % = freight ÷ ' + lbTxt(TP.freightLimitLb) + ': ' + TP.front.label.toLowerCase() + ' ' + lbTxt(TP.front.capLb) + ' + ' +
-    TP.rear.label.toLowerCase() + ' ' + lbTxt(TP.rear.capLb) + ', the most freight this demo lets one trailer carry (a demo setting).';
+  // v55: all built from the trailer profile (TP); v57: real-world tandem model with assumed tare
+  const EQUIP_SHORT = TP.freightOnly
+    ? TP.name + ' · ' + TP.front.kind + ' + ' + TP.rear.kind + ' rear axle · ' + FREIGHT_ONLY
+    : TP.name + ' · drive tandem + rear tandem · ' + FREIGHT_ONLY;
+  const EQUIP_LONG = TP.freightOnly
+    ? 'Demo trailer: ' + TP.lengthFt + ' ft long, ' + TP.sections + ' sections of ' + TP.sectionFt + ' ft. ' +
+      'Front support: ' + TP.front.kind + ' at ' + TP.front.atFt + ' ft from the nose (' + lbTxt(TP.front.capLb) + ', ' + TP.front.capWhy + '). ' +
+      'Rear: one ' + TP.rear.kind + ' axle at ' + TP.rear.atFt + ' ft (' + lbTxt(TP.rear.capLb) + ', the ' + TP.rear.capWhy + '; a tandem would allow 34,000 lb). ' +
+      'Weights are freight only: the trailer\'s own weight is not counted, so these are freight checks, not a scale ticket. ' +
+      'Other trailer types (28 ft pups, 53 ft) become a setting in the real version.'
+    : 'Demo rig: ' + TP.lengthFt + ' ft van, ' + TP.sections + ' sections of ' + TP.sectionFt + ' ft. ' +
+      'The kingpin (' + TP.front.atFt + ' ft from the nose) sits on the tractor; its load rides on the tractor\'s drive tandem (limit ' + lbTxt(TP.front.capLb) + '). ' +
+      'The rear tandem is centered at ' + TP.rear.atFt + ' ft (limit ' + lbTxt(TP.rear.capLb) + '). Gross limit ' + lbTxt(GROSS_LIMIT_LB) + '. ' +
+      'Checked as freight + assumed tare: tractor ' + lbTxt(TP.tare.tractorLb) + ' (steer ' + lbTxt(TP.tare.steerLb) + ' + drives ' + lbTxt(TP.tare.tractorDrivesLb) + '), ' +
+      'trailer ' + lbTxt(TP.tare.trailerLb) + ' (' + lbTxt(TP.tare.trailerKingpinLb) + ' at the kingpin + ' + lbTxt(TP.tare.trailerRearLb) + ' on the rear tandem). ' +
+      'So before any freight the drive tandem carries ' + lbTxt(TARE_FRONT_LB) + ', the rear tandem ' + lbTxt(TARE_REAR_LB) + ' and the gross is ' + lbTxt(TARE_TOTAL_LB) + '. ' +
+      'Typical weights, not a scale ticket. Other trailer types (28 ft pups, 53 ft) become a setting in the real version.';
+  const WEIGHT_BASIS_TEXT = TP.freightOnly
+    ? 'Weight % = freight ÷ ' + lbTxt(TP.freightLimitLb) + ': ' + TP.front.label.toLowerCase() + ' ' + lbTxt(TP.front.capLb) + ' + ' +
+      TP.rear.label.toLowerCase() + ' ' + lbTxt(TP.rear.capLb) + ', the most freight this demo lets one trailer carry (a demo setting).'
+    : 'Weight % = freight ÷ ' + lbTxt(TP.freightLimitLb) + ' (the ' + lbTxt(GROSS_LIMIT_LB) + ' gross limit − ' + lbTxt(TARE_TOTAL_LB) + ' assumed tractor + trailer tare): the most freight one trailer can legally carry.';
   /** v55: how a piece's weight splits between the two supports (the planner's physics, in words). */
-  const SUPPORT_RULE_TEXT =
-    'A piece\'s weight is shared by the ' + TP.front.kind + ' (at ' + TP.front.atFt + ' ft) and the rear axle (at ' + TP.rear.atFt +
-    ' ft) by where it sits: the closer to one, the more that one carries. Heavy pieces go on the floor, never in the 4 ft nose or tail.';
+  const SUPPORT_RULE_TEXT = TP.freightOnly
+    ? 'A piece\'s weight is shared by the ' + TP.front.kind + ' (at ' + TP.front.atFt + ' ft) and the rear axle (at ' + TP.rear.atFt +
+      ' ft) by where it sits: the closer to one, the more that one carries. Heavy pieces go on the floor, never in the 4 ft nose or tail.'
+    : 'A piece\'s weight is shared by the kingpin (at ' + TP.front.atFt + ' ft, carried by the tractor\'s drive tandem) and the rear tandem (at ' + TP.rear.atFt +
+      ' ft) by where it sits: the closer to one, the more that one carries. Heavy pieces go on the floor, never in the 4 ft nose or tail.';
 
   /** v54: "Each move ≈ 4 min handling + 0.5 min per door of travel". */
   function crewMoveTimeRuleText() {
@@ -3501,7 +3681,7 @@
     return (
       '1 move = one forklift trip carrying one piece. Each move ≈ ' + mpm + ' min handling + ' + CREW_TRAVEL_MIN_PER_DOOR +
       ' min per door of travel, rounded up to whole minutes (change it on the summary). ' +
-      'Doors apart = how far apart the IN door and the OUT door sit along the dock wall, as drawn on the map (IN 1–5 sit right above Doors 21–25): IN 2 to Door 22 is 0 doors apart (0 min travel); IN 1 to Door 23 is 2 apart (1 min).'
+      'Cross-dock: IN 1–5 face Doors 21–25 across the dock floor, as drawn on the map. Doors apart = how far sideways the forklift drives on top of the trip straight across: IN 2 to Door 22 is straight across, 0 doors apart (0 min travel); IN 1 to Door 23 is 2 apart (1 min).'
     );
   }
 
@@ -3563,6 +3743,20 @@
     return L + '×' + W + ' in' + (kind ? ' ' + kind : '');
   }
 
+  /** v57: card format: "steel parts skid, 48×40 in footprint, 46 in tall" (footprint L×W, height separate). */
+  function formatPieceSizeCard(p) {
+    const w = Number(p && p.w);
+    const d = Number(p && p.d);
+    const h = Number(p && p.h);
+    const kind = String((p && p.kind) || '').trim();
+    if (!(Number.isFinite(w) && Number.isFinite(d) && w > 0 && d > 0)) return kind;
+    const bits = [];
+    if (kind) bits.push(kind);
+    bits.push(Math.max(w, d) + '×' + Math.min(w, d) + ' in footprint');
+    if (Number.isFinite(h) && h > 0) bits.push(h + ' in tall');
+    return bits.join(', ');
+  }
+
   /** v51: list format — "48×40 in pallet · 48 in tall" (same L×W style everywhere). */
   function formatPieceSizeFull(p) {
     const base = formatPieceSize(p) || '';
@@ -3614,7 +3808,8 @@
     const ordN = pieceLoadOrdinal(m);
     if (m.pro && ordN && ordN.n > 1) bits.push('piece ' + ordN.k + ' of ' + ordN.n + ' for PRO ' + m.pro + ' (loads in slot order)');
     else if (m.pro) bits.push('PRO ' + m.pro + (ordN && ordN.n === 1 ? ' (1 piece)' : ''));
-    const size = formatPieceSize(m);
+    // v57: say what the numbers are: "pallet, 48×40 in footprint, 48 in tall"
+    const size = formatPieceSizeCard(m);
     if (size) bits.push(size);
     const wt = Number(m.weight);
     if (Number.isFinite(wt) && wt > 0) bits.push(fmtLb(wt));
@@ -3751,12 +3946,12 @@
       let split = '';
       if (Number.isFinite(r)) {
         const rp = Math.round(r * 100);
-        if (rp >= 95) split = ': right over the rear axle (' + TP.rear.atFt + ' ft), so the rear axle carries it';
+        if (rp >= 95) split = ': right over the ' + REAR_SHORT + ' (' + TP.rear.atFt + ' ft), so the ' + REAR_SHORT + ' carries it';
         else if (rp <= 5) split = ': right at the ' + TP.front.kind + ' (' + TP.front.atFt + ' ft), so the ' + TP.front.kind + ' carries it';
         else {
-          split = ': between the ' + TP.front.kind + ' (' + TP.front.atFt + ' ft) and the rear axle (' + TP.rear.atFt + ' ft)' +
-            (rp > 55 ? ', closer to the axle' : rp < 45 ? ', closer to the ' + TP.front.kind : '') +
-            ', so about ' + (100 - rp) + '% of its weight is on the ' + TP.front.kind + ' and ' + rp + '% on the rear axle';
+          split = ': between the ' + TP.front.kind + ' (' + TP.front.atFt + ' ft) and the ' + REAR_SHORT + ' (' + TP.rear.atFt + ' ft)' +
+            (rp > 55 ? ', closer to the ' + REAR_SHORT : rp < 45 ? ', closer to the ' + TP.front.kind : '') +
+            ', so about ' + (100 - rp) + '% of its weight is on the ' + TP.front.kind + (TARE_FRONT_LB ? ' (drive tandem)' : '') + ' and ' + rp + '% on the ' + REAR_SHORT;
         }
       }
       return (
@@ -3804,24 +3999,35 @@
         : '';
       const li = (t) => '<li>' + escapeHtml(t) + '</li>';
       const gap = crewFinishedAxleGapPct();
-      // v54: the key rules and how to read the map, shown open on the first card
+      // v57: the KEY rules stay open on the first card, short; the full rules,
+      // map reading, timing and equipment are one tap away ("More about the rules")
       const rules =
         '<div class="ctr-sub">Key rules (the planner follows them on every move)</div><ul>' +
+        li('Heavy (over ' + fmtLb(PUP_END_LIGHT_MAX_LB_UI) + ') rides on the floor, never in the 4 ft nose or tail.') +
+        li('Every 4 ft section: ' + fmtLb(TP.sectionMaxLb) + ' max. Deck pieces: ' + fmtLb(DECK_PIECE_MAX_LB_UI) + ' or less, never heavier than the piece under it.') +
+        li(GROSS_LIMIT_LB
+          ? TP.front.label + ' and ' + TP.rear.label.toLowerCase() + ' ' + fmtLb(TP.front.capLb) + ' each, gross ' + fmtLb(GROSS_LIMIT_LB) + ' (' + FREIGHT_ONLY + ').'
+          : TP_RULES.supports) +
+        li('One forklift per trailer at a time; at most 2 per inbound door.') +
+        '</ul>';
+      const fullRules =
+        '<div class="ctr-sub">All the rules</div><ul>' +
         li(TP_RULES.ends + ' Over ' + fmtLb(PUP_END_LIGHT_MAX_LB_UI) + ' = "heavy".') +
         li(TP_RULES.section) +
         li('Heavy pieces go on the floor. ' + SUPPORT_RULE_TEXT.replace(' Heavy pieces go on the floor, never in the 4 ft nose or tail.', '')) +
         li('Decks: Deck 2 and Deck 3 sit on load bars. A deck piece is ' + fmtLb(DECK_PIECE_MAX_LB_UI) + ' or less and never heavier than the piece under it. Stacks stay under ' + TP.stackMaxIn + ' in (' + TP.insideHeightIn + ' in inside height assumed).') +
         li('Fragile: floor only, nothing on top.') +
-        li(TP_RULES.supports + ' Balanced = the heavier one carries no more than 25% more than the lighter' + (gap ? '; all ' + outN + ' demo trailers finish within ' + gap + '%.' : '.')) +
+        li(TP_RULES.supports + ' Balanced = the freight on the heavier end is no more than 25% more than on the lighter end' + (gap ? '; all ' + outN + ' demo trailers finish within ' + gap + '%.' : '.')) +
         li('Where things are: ' + sectionZonesText() + '. Across the width: Left / Center / Right.') +
         li('Forklifts: never two in one trailer at the same time; at most 2 pull from one inbound door; the forklift free longest takes the next move.') +
         li(crewSampleSettingsText()) +
         '</ul>' +
         '<div class="ctr-sub">Reading the map</div><ul>' +
-        li('Circles 1–5 are the forklifts, drawn where they are now: at an inbound door picking up, or on an OUT door right after a drop.') +
+        li('Cross-dock: inbound doors IN 1–5 (top) face outbound Doors 21–25 (bottom) across the dock floor. A forklift drives straight across, plus sideways when the doors are not facing: that sideways distance is "doors apart".') +
+        li('Circles 1–5 are the forklifts, drawn where they are now: at an inbound door picking up. "FL 4" on an OUT door = forklift 4 just set its piece in that trailer.') +
         li('"FL 3 coming" under an OUT door = forklift 3 is bringing that trailer\'s next piece. "FL 3 next" = forklift 3 just dropped somewhere else and comes here next (the card says why). "Waiting" = free but blocked right now (the card says why); "Done" = no work left for it.') +
         li('The small green square that moves on the map = the piece on its way, from its inbound door to the OUT trailer. In the side view, the yellow block = this piece (the one on the card).') +
-        li('IN 81001 = the inbound trailer at that door. OUT chip = door, trailer, city, pieces loaded / total.') +
+        li('IN 81001 = the inbound trailer at that door. OUT chip = door, trailer, city code (SLC Salt Lake City, UT · DEN Denver, CO · SAT San Antonio, TX · MSO Missoula, MT · RAP Rapid City, SD), pieces loaded / total.') +
         '</ul>' +
         '<p class="ctr-equip">' + escapeHtml(EQUIP_LONG) + '</p>';
       return {
@@ -3835,7 +4041,8 @@
         note: savedLine.trim(),
         rules,
         more:
-          '<ul>' +
+          fullRules +
+          '<div class="ctr-sub">How the run works</div><ul>' +
           li('Whichever forklift is free first takes the next move; far doors take longer, so the order is not 1→5.') +
           li('Never two forklifts in one trailer at the same time: they would block each other in the trailer doorway. A different forklift can take over a trailer later, and the card says who and why. That is why some forklifts wait near the end.') +
           li('At most 2 forklifts pull from one inbound door.') +
@@ -3887,8 +4094,8 @@
     crewTour.frontHeavySeq = ev.seq;
     return (
       'Why the front reads heavier right now: loading starts at the nose, right by the ' + TP.front.kind + ' (' + TP.front.atFt + ' ft), so the ' + TP.front.kind + ' carries most of those first pieces. ' +
-      'Pieces near the tail sit by the rear axle (' + TP.rear.atFt + ' ft) and add almost nothing to the front reading, so late in the load the front number barely moves while the rear catches up. ' +
-      'When full, OUT ' + door + ': ' + fmtLb(full.frontAxle) + ' ' + TP.front.label.toLowerCase() + ', ' + fmtLb(full.rearAxle) + ' ' + TP.rear.label.toLowerCase() + ' (' + FREIGHT_ONLY + ').'
+      'Pieces near the tail sit by the ' + REAR_SHORT + ' (' + TP.rear.atFt + ' ft) and add almost nothing to the front reading, so late in the load the front number barely moves while the rear catches up. ' +
+      'When full, OUT ' + door + ' has ' + fmtLb(full.frontAxle) + ' of freight on the ' + FRONT_SHORT + ' and ' + fmtLb(full.rearAxle) + ' on the ' + REAR_SHORT + ' (freight only; with the assumed tare: ' + fmtLb(estFrontLb(full.frontAxle)) + ' and ' + fmtLb(estRearLb(full.rearAxle)) + ').'
     );
   }
 
@@ -4107,12 +4314,14 @@
     const loaded = pieces.filter((p) => p.done);
     const w = computePupAxleWeights(loaded);
     const pace = crewDemo.bossMode ? crewPaceForDoor(d) : null;
+    // v57: axle groups and gross = freight + assumed tare (estimates); nose/tail = freight
     const cells = [
-      [TP.front.label, w.frontAxle, TP.front.capLb],
-      [TP.rear.label, w.rearAxle, TP.rear.capLb],
-      ['Nose (sec ' + TP.noseSections.join(',') + ')', w.nose, TP.sectionMaxLb],
-      ['Tail (sec ' + TP.tailSections.join(',') + ')', w.tail, TP.sectionMaxLb],
+      [TP.front.label, estFrontLb(w.frontAxle), TP.front.capLb],
+      [TP.rear.label, estRearLb(w.rearAxle), TP.rear.capLb],
     ];
+    if (GROSS_LIMIT_LB) cells.push(['Gross', estGrossLb(w.frontAxle + w.rearAxle), GROSS_LIMIT_LB]);
+    cells.push(['Nose (sec ' + TP.noseSections.join(',') + ')', w.nose, TP.sectionMaxLb]);
+    cells.push(['Tail (sec ' + TP.tailSections.join(',') + ')', w.tail, TP.sectionMaxLb]);
     // v55: one short line for the phone card (the full gauges are in the bigger view)
     const gaugeSt = cells.map(([label, v, cap]) => ({ label, st: weightCellStatus(v, cap) }));
     const overG = gaugeSt.filter((g) => g.st.cls === 'is-over' || g.st.cls === 'is-hot');
@@ -4127,7 +4336,7 @@
         const st = weightCellStatus(v, cap);
         // v53: units + the limit next to every value
         return (
-          '<span class="cts-cell' + (st.cls ? ' ' + st.cls : '') + '"><span class="cts-label">' +
+          '<span class="cts-cell' + (st.cls ? ' ' + st.cls : '') + (label === 'Gross' ? ' is-gross' : '') + '"><span class="cts-label">' +
           escapeHtml(label) + '</span><span class="cts-val"><b>' + escapeHtml(Math.round(v).toLocaleString('en-US')) + '</b>' +
           '<span class="cts-cap"> / ' + escapeHtml(Math.round(cap).toLocaleString('en-US')) + ' lb</span></span>' +
           (st.tag ? ' <i>' + escapeHtml(st.tag) + '</i>' : '') + '</span>'
@@ -4152,16 +4361,17 @@
     };
     const fullGap = gapPct(full.frontAxle, full.rearAxle);
     let balance = '';
+    // v57: balance is about the FREIGHT split between the two ends (tare left out)
     if (left > 0 && w.frontAxle > w.rearAxle * AXLE_BALANCE_RATIO) {
-      balance = 'Front-heavy for now: the first pieces went in near the ' + TP.front.kind + '; pieces near the tail add mostly to the rear axle · when full: ' +
+      balance = 'Front-heavy for now: the first pieces went in near the kingpin; pieces near the tail add mostly to the ' + REAR_SHORT + ' · freight when full: ' +
         Math.round(full.frontAxle).toLocaleString('en-US') + ' front / ' + Math.round(full.rearAxle).toLocaleString('en-US') + ' rear lb' +
         (fullGap != null ? ' (' + fullGap + '% apart; balanced = within 25%)' : '');
     } else if (w.frontAxle > 0 || w.rearAxle > 0) {
       const g = gapPct(w.frontAxle, w.rearAxle);
       if (g != null && g <= 25) {
-        balance = (left > 0 ? 'Axles balanced now' : 'Axles balanced') + ': ' + (w.rearAxle > w.frontAxle ? 'rear' : 'front') + ' carries ' + g + '% more (balanced = within 25%)';
+        balance = (left > 0 ? 'Freight balanced now' : 'Freight balanced') + ': the ' + (w.rearAxle > w.frontAxle ? REAR_SHORT : FRONT_SHORT) + ' end carries ' + g + '% more freight (balanced = within 25%)';
       } else {
-        balance = (w.rearAxle > w.frontAxle ? 'Rear' : 'Front') + ' axle carries more right now' + (g != null ? ' (' + g + '% more)' : '');
+        balance = 'The ' + (w.rearAxle > w.frontAxle ? REAR_SHORT : FRONT_SHORT) + ' end carries more freight right now' + (g != null ? ' (' + g + '% more)' : '');
       }
     }
     return (
@@ -4170,10 +4380,11 @@
       '<div class="cts-head"><b>OUT ' + escapeHtml(d) + ' · Trl ' + escapeHtml(info.trailerNumber || '—') + ' · ' +
       escapeHtml(info.destination || '') + '</b></div>' +
       '<div class="cts-counts">' + escapeHtml(trailerCountsLine(d)) + '</div>' + paceHtml +
-      (o.inExpand ? '' : buildMiniSideViewHtml(pieces, d)) +
+      (o.inExpand ? '' : buildMiniSideViewHtml(pieces, d) +
+        '<div class="cts-sidenote">Side view of this trailer: the big panel on the left, under the map (yellow = this piece).</div>') +
       '<div class="cts-wsum">' + escapeHtml(wsum) + '</div>' +
       '<div class="cts-wtitle">Weights on board now (' + FREIGHT_ONLY + ', lb / limit)</div>' +
-      '<div class="cts-cells" aria-label="Weight check, on board now, value / limit in lb, freight only">' + cellsHtml + '</div>' +
+      '<div class="cts-cells" aria-label="Weight check, on board now, value / limit in lb, ' + escapeHtml(FREIGHT_ONLY) + '">' + cellsHtml + '</div>' +
       (balance ? '<div class="cts-balance">' + escapeHtml(balance) + '</div>' : '') +
       (!o.noHint && pace && (pace.status === 'tight' || pace.status === 'late')
         ? '<div class="cts-hint">' +
@@ -4475,6 +4686,39 @@
     if (outTarget) outTarget.classList.add('is-tour-target');
   }
 
+  /**
+   * v57: on a Quick-tour stop the long parts (stop explanation, piece/trip
+   * detail, "Why here") move into the "More" toggle, so the card shows a
+   * headline, one line of why, the move and the trailer box. On Every-move
+   * cards they stay in place (one move per card, short already).
+   */
+  function placeCrewTourParts(quick, ev, parts) {
+    const more = crewTour.moreEl;
+    const moved = crewTour.moreMovedEl;
+    const bubble = crewTour.bubble;
+    if (!more || !moved || !bubble) return;
+    const longEls = [crewTour.stopExtraEl, crewTour.detailEl, crewTour.whyEl].filter(Boolean);
+    if (quick) {
+      longEls.forEach((n) => moved.appendChild(n));
+    } else {
+      // back to their usual spots
+      if (crewTour.stopExtraEl && crewTour.trailerEl) bubble.insertBefore(crewTour.stopExtraEl, crewTour.trailerEl);
+      if (crewTour.noteEl) {
+        if (crewTour.detailEl) bubble.insertBefore(crewTour.detailEl, crewTour.noteEl);
+        if (crewTour.whyEl) bubble.insertBefore(crewTour.whyEl, crewTour.noteEl);
+      }
+    }
+    if (crewTour.moreBodyEl) crewTour.moreBodyEl.innerHTML = parts.more || '';
+    const movedHasText = quick && longEls.some((n) => !n.hidden && n.textContent.trim());
+    more.hidden = !(parts.more || movedHasText);
+    more.open = false;
+    if (crewTour.moreSumEl) {
+      crewTour.moreSumEl.textContent = ev && ev.intro
+        ? 'More about the rules, the map and the times'
+        : 'More: the piece, its trip and why it goes here';
+    }
+  }
+
   function showCrewTourEvent(ev) {
     ensureCrewTourDom();
     crewTour.active = ev;
@@ -4528,16 +4772,27 @@
         crewDemo.quickStops.length + ' stops = ' + crewDemo.quickStops.length + ' key moments; the ' + total +
         ' forklift moves in between play on the map. The "Trailer being loaded" box on each card is the trailer that just got a piece. ' +
         'Gray hatched freight was loaded by the earlier shift with this same planner. ' +
-        'Each trip = ' + (Number(crewDemo.minPerMove) || CREW_MIN_PER_MOVE) + ' min handling + ' + CREW_TRAVEL_MIN_PER_DOOR + ' min per door apart along the dock wall (as drawn: IN 2 sits right above Door 22, so that trip is 0 doors apart, 0 min travel).';
+        'Each trip = ' + (Number(crewDemo.minPerMove) || CREW_MIN_PER_MOVE) + ' min handling + ' + CREW_TRAVEL_MIN_PER_DOOR + ' min per door apart (cross-dock: IN 2 faces Door 22 straight across the dock floor, so that trip is 0 doors apart, 0 min travel).';
     }
     if (crewTour.stopExtraEl) {
       crewTour.stopExtraEl.innerHTML = qText && qText.extra ? escapeHtml(qText.extra) + (qText.extraHtml || '') : '';
       crewTour.stopExtraEl.hidden = !(qText && qText.extra);
     }
+    // v57: headline + ONE line of why stay visible; the rest goes behind "More"
+    if (crewTour.stopShortEl) {
+      crewTour.stopShortEl.textContent = qText && qText.short ? qText.short : '';
+      crewTour.stopShortEl.hidden = !(qText && qText.short);
+    }
+    if (crewTour.stopListEl) {
+      crewTour.stopListEl.innerHTML = qText && qText.listHtml ? qText.listHtml : '';
+      crewTour.stopListEl.hidden = !(qText && qText.listHtml);
+    }
     // v56: remember who works which trailer at this stop, so the next stop can say what changed
     if (qStop) {
       const snapMap = {};
       crewDemo.active.forEach((a) => {
+        const st0 = crewOpStatus(a);
+        if (st0 === 'waiting' || st0 === 'done') return;
         const mm = a.move || a.justDone;
         if (mm) snapMap[a.operator] = String(mm.toDoor || '');
       });
@@ -4546,8 +4801,10 @@
     if (crewTour.trailerEl) {
       const stripDoor = ev.move && ev.move.toDoor ? String(ev.move.toDoor) : String(state.crewOutDoor || '');
       // v54: the tight stop says its advice once (in the blue box), not twice
-      crewTour.trailerEl.innerHTML = stripDoor ? buildTourTrailerStripHtml(stripDoor, { noHint: Boolean(qStop && qStop.key === 'tight') }) : '';
-      crewTour.trailerEl.hidden = !stripDoor;
+      // v57: the first card is about the rules, not a trailer: no trailer box there
+      const showStrip = stripDoor && !ev.intro;
+      crewTour.trailerEl.innerHTML = showStrip ? buildTourTrailerStripHtml(stripDoor, { noHint: Boolean(qStop && qStop.key === 'tight') }) : '';
+      crewTour.trailerEl.hidden = !showStrip;
     }
     if (crewTour.rulesEl) {
       crewTour.rulesEl.innerHTML = parts.rules || '';
@@ -4566,11 +4823,7 @@
       crewTour.noteEl.textContent = parts.note || '';
       crewTour.noteEl.hidden = !parts.note;
     }
-    if (crewTour.moreEl) {
-      crewTour.moreEl.hidden = !parts.more;
-      crewTour.moreEl.open = false;
-      if (crewTour.moreBodyEl) crewTour.moreBodyEl.innerHTML = parts.more || '';
-    }
+    placeCrewTourParts(Boolean(qStop) || Boolean(ev && ev.intro), ev, parts);
     if (crewTour.continueBtn) {
       crewTour.continueBtn.textContent = ev.intro
         ? 'Start'
@@ -4591,7 +4844,7 @@
     if (crewTour.bubble) crewTour.bubble.scrollTop = 0;
     // v56: a card that appears on its own (quick-tour stop after fast play, the
     // intro, a resumed tour) takes the very first tap at once. Only a card shown
-    // BY a Continue tap keeps the 400 ms window, so the second tap of one fast
+    // BY a Continue tap keeps the 150 ms window (v57), so the second tap of one fast
     // double tap does not skip the card it just opened.
     if (!crewTour.handling) {
       crewTour.lastAcceptedAt = -1e9;
@@ -4604,7 +4857,7 @@
     } catch (e) {
       /* ignore */
     }
-    // v55: Continue looks dimmed only for what is left of the 400 ms after the
+    // v55: Continue looks dimmed only for what is left of the 150 ms (v57) after the
     // previous accepted tap (the one window where a tap is ignored)
     if (crewTour.continueBtn) {
       clearTimeout(crewTour.settleTimer);
@@ -4773,6 +5026,11 @@
 
   /** Tour finished: close the card, show the boss summary. */
   function finishCrewTour() {
+    // v57: the tap that ended the tour arms the ghost-tap shield on that spot
+    if (crewTour.handling && crewTour.tapRect) {
+      crewTour.ghostRect = crewTour.tapRect;
+      crewTour.ghostUntil = (typeof performance !== 'undefined' ? performance.now() : Date.now()) + CREW_TOUR_GHOST_MS;
+    }
     dismissCrewTourPopup({ keepResume: false });
     if (crewDemo.bossMode && crewDemoAllDone()) saveCrewTourProgress(crewDemo.doneCount, true);
     stopCrewDemoPlay();
@@ -5357,6 +5615,8 @@
           workingDoors: doors.size,
           // v56: forklifts shown under "Waiting" on this card
           waiting: crewDemo.active.filter((a) => crewOpStatus(a) === 'waiting').length,
+          // v57: forklifts counted working on this card (same status as the status line)
+          working: crewDemo.active.filter((a) => { const st = crewOpStatus(a); return st === 'pulling' || st === 'dropping'; }).length,
         });
       }
       return {
@@ -5630,6 +5890,11 @@
         });
         crewDemo.switches.push({ op: finisher.operator, from: prevDoor, to: String(plan.toDoor || ''), at: crewDemo.doneCount, why: b });
       }
+      if (!plan) {
+        // v57: nothing it may take right now: Waiting from this card on
+        finisher.idle = true;
+        finisher.idleSince = crewDemo.doneCount;
+      }
     }
   }
 
@@ -5857,7 +6122,7 @@
     return crewDemo.active.map((a) => {
       const m = a.move || a.justDone;
       const st = crewOpStatus(a);
-      if (!m || allDone) {
+      if (!m || allDone || st === 'waiting' || st === 'done') {
         const isDone = allDone || st === 'done';
         return {
           operator: a.operator,
@@ -5907,6 +6172,7 @@
         nextLine: '',
         idle: false,
         dropping,
+        nextDoor: dropping && a.nextPlan ? String(a.nextPlan.toDoor || '') : '',
         demoMove: m,
       };
     });
@@ -5962,8 +6228,10 @@
       if (!crewDemo.seeded) {
         const plan = DockStorage.readLoadPlan();
         const n = plan ? planMovesNormalized(plan).length : 0;
+        // v57: the stored plan is the user's own (or a generated sample); the boss
+        // demo always uses its own fixed sample freight, so say both numbers
         el.crewDemoProgress.textContent = n
-          ? `Plan ready: ${n} moves · not started. Tap Show boss demo, or Crew (5) then Play.`
+          ? `Your current plan: ${n} moves · not started (Crew (5) then Play runs it). Show boss demo uses its own fixed sample freight: ${BOSS_DEMO_MOVES} moves.`
           : 'No plan yet. Tap Show boss demo.';
       } else {
         const modeLabel = solo ? 'Solo' : boss ? (crewTour.mode === 'every' ? 'Every move' : 'Quick tour') : 'Crew';
@@ -6336,7 +6604,7 @@
       const pieces = piecesForOutboundTrailer(L.trailerNumber);
       if (!pieces.length) return;
       const w = computePupAxleWeights(pieces);
-      const legal = !(w.frontOver || w.rearOver || w.noseOver || w.tailOver || w.sectionOver);
+      const legal = !(w.frontOver || w.rearOver || w.grossOver || w.noseOver || w.tailOver || w.sectionOver);
       if (!legal) allLegal = false;
       totalLb += w.total;
       totalPieces += pieces.length;
@@ -6376,6 +6644,9 @@
         lb: w.total,
         front: w.frontAxle,
         rear: w.rearAxle,
+        estFront: w.estFront,
+        estRear: w.estRear,
+        estGross: w.estGross,
         lengthPct,
         fill,
         legal,
@@ -6399,6 +6670,7 @@
       WEIGHT_BASIS_TEXT + ' ' + EQUIP_LONG;
     const ops = crewDemo.active.slice().sort((a, b) => a.operator - b.operator);
     const minutes = Math.max(1, Math.round(run.minutes));
+    const shiftStart = Number(crewDemo.startMin) || CREW_SAMPLE_START_MIN;
     const laborHours = (ops.length * minutes) / 60;
     const rate = crewLaborRateSetting();
     const opsHtml = ops
@@ -6423,8 +6695,10 @@
           ' <span class="boss-sum-fill is-weight">Weight: ' + r.weightPct + '% of ' + escapeHtml(lbTxt(TP.freightLimitLb)) + '</span></div>' +
           '<div class="boss-sum-row-facts">' + r.pieces + ' pieces on board' +
           (r.preN ? ' (' + r.preN + ' loaded earlier)' : '') + ' · ' + escapeHtml(fmtLb(r.lb)) +
-          ' · ' + escapeHtml(TP.front.kind) + ' ' + escapeHtml(Math.round(r.front).toLocaleString('en-US')) + ' / rear axle ' +
-          escapeHtml(Math.round(r.rear).toLocaleString('en-US')) + ' lb · ' +
+          ' · ' + (GROSS_LIMIT_LB
+            ? escapeHtml(FRONT_SHORT) + ' ' + escapeHtml(Math.round(r.estFront).toLocaleString('en-US')) + ' / ' + escapeHtml(REAR_SHORT) + ' ' +
+              escapeHtml(Math.round(r.estRear).toLocaleString('en-US')) + ' / gross ' + escapeHtml(Math.round(r.estGross).toLocaleString('en-US')) + ' lb'
+            : escapeHtml(TP.front.kind) + ' ' + escapeHtml(Math.round(r.front).toLocaleString('en-US')) + ' / rear axle ' + escapeHtml(Math.round(r.rear).toLocaleString('en-US')) + ' lb') + ' · ' +
           (r.legal ? 'within limits ✓ (' + FREIGHT_ONLY + ')' : 'OVER a limit ✗') + '</div>' +
           (r.timeTxt ? '<div class="boss-sum-row-time' + (r.late ? ' is-late' : '') + '">' + escapeHtml(r.timeTxt) + '</div>' : '') +
           (r.note ? '<div class="boss-sum-row-note">' + escapeHtml(r.note) + '</div>' : '') +
@@ -6437,15 +6711,14 @@
     // v52: ONE headline from real computed figures only (no invented savings or baseline)
     const pcts = Array.from(new Set(rows.map((r) => r.lengthPct))).sort((a, b) => a - b);
     const pctTxt = pcts.length === 1 ? pcts[0] + '%' : pcts[0] + '–' + pcts[pcts.length - 1] + '%';
+    // v57: a SHORT headline; the facts sit in the 3 big numbers and the details below
+    const allFull = pcts.length === 1 && pcts[0] >= 100;
     const headline =
-      rows.length + ' trailer' + (rows.length === 1 ? '' : 's') + ' out ' +
-      (pcts.length === 1 && pcts[0] >= 100 ? 'with the floor full (no floor length left)' : pctTxt + ' of floor length used') +
-      (wTxt ? ' at ' + wTxt + ' of the weight limit' : '') + ', ' +
-      (allLegal ? 'all within the ' + TP.front.kind + ' and rear-axle limits (' + FREIGHT_ONLY + ')' : 'NOT all within the ' + TP.front.kind + ' and rear-axle limits') + ', ' +
-      onTime + ' of ' + rows.length + ' on time' +
-      (tightList.length ? ' (' + tightList.map((t) => 'OUT ' + t.door + ' tight: ' + t.spare + ' min to spare').join(', ') + ')' : '') +
-      ' · ' + laborHours.toFixed(1) + ' forklift labor hours' +
-      (rate ? ' · $' + Math.round(laborHours * rate).toLocaleString('en-US') + ' labor' : '');
+      allFull && allLegal && onTime === rows.length
+        ? 'All ' + rows.length + ' trailers out full, within every weight limit, and on time.'
+        : rows.length + ' trailers out' + (allFull ? ' full' : ' (' + pctTxt + ' of floor length)') + '; ' +
+          (allLegal ? 'all within the weight limits' : 'NOT all within the weight limits') + '; ' + onTime + ' of ' + rows.length + ' on time.';
+    void wTxt;
     const laborScope =
       'Forklift time for these ' + (crewDemo.total || 0) + ' moves only (' + ops.length + ' forklifts × ' + minutes + ' min). ' +
       'Waiting time included (a forklift waiting is still paid). Not included: the ' + totalPre + ' pieces loaded earlier, clerks, and breaks.';
@@ -6478,16 +6751,32 @@
       '<div class="boss-sum-kicker">Boss summary · sample shift</div>' +
       '<h3 class="boss-sum-title">Dock loaded — Ready</h3>' +
       '<p class="boss-sum-headline">' + escapeHtml(headline) + '</p>' +
+      // v57: lead with 3 big numbers
+      '<div class="boss-sum-big">' +
+      '<div class="bsb' + (allFull ? '' : ' is-warn') + '"><b>' + rows.filter((r) => r.lengthPct >= 100).length + '/' + rows.length + '</b><span>out with the floor full</span></div>' +
+      '<div class="bsb' + (allLegal ? '' : ' is-bad') + '"><b>' + rows.filter((r) => r.legal).length + '/' + rows.length + '</b><span>within every weight limit' + (GROSS_LIMIT_LB ? ' (gross under ' + escapeHtml(lbTxt(GROSS_LIMIT_LB)) + ', ' + escapeHtml(FREIGHT_ONLY) + ')' : ' (' + escapeHtml(FREIGHT_ONLY) + ')') + '</span></div>' +
+      '<div class="bsb' + (onTime === rows.length ? '' : ' is-bad') + '"><b>' + onTime + '/' + rows.length + '</b><span>on time' + (tightList.length ? ' (' + tightList.map((t) => 'OUT ' + t.door + ' tight: ' + t.spare + ' min spare').join(', ') + ')' : '') + '</span></div>' +
+      '</div>' +
+      '<p class="boss-sum-labor-line">' + laborHours.toFixed(1) + ' forklift labor hours · ' + escapeHtml(formatClock(shiftStart)) + ' to ' + escapeHtml(formatDoneClock(shiftStart + run.minutes)) + ' (sample shift)' +
+      (rate ? ' · $' + escapeHtml(Math.round(laborHours * rate).toLocaleString('en-US')) + ' labor' : '') + '</p>' +
+      '<details class="boss-sum-details" id="bossSumDetails"' + (state.bossSumDetailsOpen ? ' open' : '') + '>' +
+      '<summary class="boss-sum-details-sum">Details: times, cost, every trailer, forklifts, compare with your dock</summary>' +
       '<div class="boss-sum-stats">' +
       // v56: trailers loaded + on time in ONE tile (6 tiles: an even 3 × 2 / 2 × 3 grid)
       '<span><b>' + rows.length + '</b> trailers loaded' +
       (rows.length ? ' · <b>' + onTime + ' of ' + rows.length + '</b> on time' + (tightList.length ? ' · ' + tightList.map((t) => 'OUT ' + t.door + ' tight (' + t.spare + ' min to spare)').join(', ') : '') : '') + '</span>' +
       '<span>this run: <b>' + crewDemo.doneCount + ' of ' + (crewDemo.total || crewDemo.doneCount) + '</b> moved · trailers: ' + totalPieces + ' pieces on board' + (totalPre ? ' (' + totalPre + ' loaded earlier)' : '') + ' · ' + escapeHtml(fmtLb(totalLb)) + '</span>' +
-      '<span><b>' + (allLegal ? 'All weight limits met ✓' : 'Limit problem ✗') + '</b>' + (allLegal ? ' (' + FREIGHT_ONLY + '; trailer weight not counted): ' + escapeHtml(TP.front.label.toLowerCase()) + ' and ' + escapeHtml(TP.rear.label.toLowerCase()) + ', every 4 ft section' : '') + '</span>' +
+      '<span><b>' + (allLegal ? 'All weight limits met ✓' : 'Limit problem ✗') + '</b>' +
+      (allLegal
+        ? (GROSS_LIMIT_LB
+          ? ' (' + FREIGHT_ONLY + '): ' + escapeHtml(FRONT_SHORT) + ' and ' + escapeHtml(REAR_SHORT) + ' under ' + escapeHtml(lbTxt(Math.min(TP.front.capLb, TP.rear.capLb))) + ', gross under ' + escapeHtml(lbTxt(GROSS_LIMIT_LB)) + '; every 4 ft section under ' + escapeHtml(lbTxt(TP.sectionMaxLb)) + ' (freight)'
+          : ' (' + FREIGHT_ONLY + '; trailer weight not counted): ' + escapeHtml(TP.front.label.toLowerCase()) + ' and ' + escapeHtml(TP.rear.label.toLowerCase()) + ', every 4 ft section')
+        : '') + '</span>' +
       (unplacedN === 0
         ? '<span><b>Unplaced 0</b> · every piece has a slot</span>'
         : '<span><b>Unplaced ' + unplacedN + '</b> · see Plan</span>') +
-      '<span><b>~' + minutes + ' min</b> with ' + ops.length + ' forklift' + (ops.length === 1 ? '' : 's') + '</span>' +
+      // v57: the time tile says what the time is
+      '<span><b>' + escapeHtml(formatClock(shiftStart)) + ' → ' + escapeHtml(formatDoneClock(shiftStart + run.minutes)) + '</b> (sample shift): ~' + minutes + ' min from the first move to the last piece on board, with ' + ops.length + ' forklift' + (ops.length === 1 ? '' : 's') + ' working at once</span>' +
       '<span><b>' + laborHours.toFixed(1) + ' forklift labor hours</b>: ' + escapeHtml(laborScope) + costHtml + '</span>' +
       '</div>' +
       '<div class="boss-sum-inputs">' +
@@ -6500,9 +6789,10 @@
       compareHtml +
       '<p class="boss-sum-fill-note">' + escapeHtml(fillNote) + '</p>' +
       '<div class="boss-sum-rows">' + trailerHtml + '</div>' +
-      '<div class="boss-sum-cols">' +
       '<div class="boss-sum-crew"><div class="boss-sum-sub">Forklifts (sample names)</div><ul>' + opsHtml + '</ul>' +
-      '<p class="boss-sum-input-hint">Busy % = minutes driving and handling ÷ the ' + minutes + ' min run. The rest is waiting: for a free inbound door (at most 2 forklifts per door), or because every trailer with moves left already had a forklift in it, mostly near the end. Assumes no breaks; add breaks to the minutes-per-move estimate.</p></div>' +
+      '<p class="boss-sum-input-hint">Busy % = minutes driving and handling ÷ the ' + minutes + ' min run. The rest is waiting: for a free inbound door (at most 2 forklifts per door), or because every trailer with moves left already had a forklift assigned, mostly near the end. Assumes no breaks; add breaks to the minutes-per-move estimate.</p></div>' +
+      '</details>' +
+      '<div class="boss-sum-cols">' +
       '<div class="boss-sum-real"><div class="boss-sum-sub">Start using it for real</div><ol>' +
       '<li>Set your door count <button type="button" class="btn tiny" data-boss-action="doors">Doors on this dock</button>. Departure times: the demo uses sample times; typing them in or importing them from your schedule is coming.</li>' +
       '<li>Forklift drivers: <b>coming: driver logins</b> (each driver signs in and gets only their own moves). Today the Operator screen shows the plan one move at a time on one phone.</li>' +
@@ -6514,7 +6804,8 @@
       '<li>OS&amp;D (Over, Short &amp; Damaged freight) photos attached to the piece and the bill</li>' +
       '<li>Export or share this summary</li>' +
       '<li>Exceptions: freight that doesn\u2019t fit, a trailer that arrives late (today the demo assumes every piece fits and every trailer is on time)</li>' +
-      '<li>Other trailer types (28 ft pup, 53 ft tandem) as a setting; today every trailer is ' + escapeHtml(EQUIP_SHORT) + '</li>' +
+      '<li>Other trailer types (28 ft pup, 53 ft) and your own tare weights as a setting; today every trailer is ' + escapeHtml(EQUIP_SHORT) + ' (typical weights, not a scale ticket)</li>' +
+      '<li>Hot loads: a priority override that moves one trailer or PRO to the front of the line</li>' +
       '</ul></div>' +
       '</div>' +
       '<div class="boss-sum-actions">' +
@@ -6528,6 +6819,7 @@
   function runBossDemoWithPlan(plan, tourMode) {
     // v55: a new run starts with the boss's own numbers blank
     clearBossOwnNumbers();
+    state.bossSumDetailsOpen = false;
     // Boss demo always starts in guided-tour mode (checkbox must match).
     setCrewTourEnabled(true);
     const ok = seedCrewDemo(plan, {
@@ -6686,8 +6978,9 @@
     const msg = n
       ? 'Your freight is back — ' + n + ' PRO' + (n === 1 ? '' : 's') + ' restored'
       : 'Demo closed — sample freight removed';
-    toast(msg);
     const notice = document.getElementById('restoreNotice');
+    // v57: the inline notice at the top says it; the bottom toast covered the Piece field
+    if (!notice) toast(msg);
     if (notice) {
       const pc = restored.pieceCount || 0;
       notice.innerHTML = n
@@ -7011,6 +7304,10 @@
           rerenderBossSummaryKeepingInputs();
         }, 0);
       });
+      // v57: the summary's Details stay open/closed across re-renders
+      el.crewDemoDone.addEventListener('toggle', (ev) => {
+        if (ev.target && ev.target.id === 'bossSumDetails') state.bossSumDetailsOpen = ev.target.open;
+      }, true);
       // v54: the compare box saves on every keystroke and updates its result in place
       el.crewDemoDone.addEventListener('input', (ev) => {
         const t = ev.target;
@@ -7641,6 +7938,12 @@
       'san antonio': 'SAT',
       'missoula montana': 'MSO',
       'rapid city south dakota': 'RAP',
+      // v57: "City, ST" names
+      'denver, co': 'DEN',
+      'salt lake city, ut': 'SLC',
+      'san antonio, tx': 'SAT',
+      'missoula, mt': 'MSO',
+      'rapid city, sd': 'RAP',
     };
     const key = d.toLowerCase();
     if (known[key]) return known[key];
@@ -8073,8 +8376,13 @@
       rear += w * r;
       front += w * (1 - r);
     });
-    const fs = weightCellStatus(front, TP.front.capLb);
-    const rs = weightCellStatus(rear, TP.rear.capLb);
+    // v57: axle groups and gross are checked as freight + assumed tare
+    const estF = estFrontLb(front);
+    const estR = estRearLb(rear);
+    const estG = estGrossLb(total);
+    const fs = weightCellStatus(estF, TP.front.capLb);
+    const rs = weightCellStatus(estR, TP.rear.capLb);
+    const gs = GROSS_LIMIT_LB ? weightCellStatus(estG, GROSS_LIMIT_LB) : { level: 0 };
     const ns = weightCellStatus(nose, PUP_ZONE_MAX_LB);
     const ts = weightCellStatus(tail, PUP_ZONE_MAX_LB);
     // v55: the 3,200 lb rule covers EVERY section (nose and tail included)
@@ -8092,9 +8400,14 @@
     if (ns.level === 2) messages.push('Nose over ' + lbTxt(PUP_ZONE_MAX_LB) + ' — use lighter freight here');
     if (ts.level === 2) messages.push('Tail over ' + lbTxt(PUP_ZONE_MAX_LB) + ' — use lighter freight here');
     if (sectionOver && ns.level < 2 && ts.level < 2) messages.push('Section ' + sectionMaxSec + ' over ' + lbTxt(PUP_ZONE_MAX_LB));
-    if (fs.level === 2) messages.push(TP.front.label + ' over ' + lbTxt(TP.front.capLb) + ' (' + lbTxt(front) + ')');
-    if (rs.level === 2) messages.push(TP.rear.label + ' over ' + lbTxt(TP.rear.capLb) + ' (' + lbTxt(rear) + ')');
+    if (fs.level === 2) messages.push(TP.front.label + ' over ' + lbTxt(TP.front.capLb) + ' (' + lbTxt(estF) + ', ' + FREIGHT_ONLY + ')');
+    if (rs.level === 2) messages.push(TP.rear.label + ' over ' + lbTxt(TP.rear.capLb) + ' (' + lbTxt(estR) + ', ' + FREIGHT_ONLY + ')');
+    if (gs.level === 2) messages.push('Gross over ' + lbTxt(GROSS_LIMIT_LB) + ' (' + lbTxt(estG) + ', ' + FREIGHT_ONLY + ')');
     return {
+      estFront: estF,
+      estRear: estR,
+      estGross: estG,
+      grossOver: gs.level === 2,
       sectionW: secW,
       sectionMax,
       sectionMaxSec,
@@ -8135,11 +8448,14 @@
     const loadedList = list.filter((p) => p && p.done);
     const live = computePupAxleWeights(loadedList);
     const cells = [
-      { label: TP.front.label, live: live.frontAxle, plan: planned.frontAxle, cap: TP.front.capLb, capTxt: 'max ' + lbTxt(TP.front.capLb) + ' (' + TP.front.capWhy + ')' },
-      { label: TP.rear.label, live: live.rearAxle, plan: planned.rearAxle, cap: TP.rear.capLb, capTxt: 'max ' + lbTxt(TP.rear.capLb) + ' (' + TP.rear.capWhy + ')' },
+      { label: TP.front.label + (TARE_FRONT_LB ? ' (kingpin load)' : ''), live: live.estFront, plan: planned.estFront, cap: TP.front.capLb, capTxt: 'max ' + lbTxt(TP.front.capLb) + ' (' + TP.front.capWhy + ')' + (TARE_FRONT_LB ? ' · incl. ' + lbTxt(TARE_FRONT_LB) + ' assumed tare' : '') },
+      { label: TP.rear.label, live: live.estRear, plan: planned.estRear, cap: TP.rear.capLb, capTxt: 'max ' + lbTxt(TP.rear.capLb) + ' (' + TP.rear.capWhy + ')' + (TARE_REAR_LB ? ' · incl. ' + lbTxt(TARE_REAR_LB) + ' assumed tare' : '') },
       { label: 'Nose (sec ' + TP.noseSections.join(',') + ', first 4 ft)', live: live.nose, plan: planned.nose, cap: PUP_ZONE_MAX_LB, capTxt: 'max ' + lbTxt(PUP_ZONE_MAX_LB) + ' (company, every section)' },
       { label: 'Tail (sec ' + TP.tailSections.join(',') + ', last 4 ft)', live: live.tail, plan: planned.tail, cap: PUP_ZONE_MAX_LB, capTxt: 'max ' + lbTxt(PUP_ZONE_MAX_LB) + ' (company, every section)' },
     ];
+    if (GROSS_LIMIT_LB) {
+      cells.splice(2, 0, { label: 'Gross (tractor + trailer + freight)', live: live.estGross, plan: planned.estGross, cap: GROSS_LIMIT_LB, capTxt: 'max ' + lbTxt(GROSS_LIMIT_LB) + ' (federal) · incl. ' + lbTxt(TARE_TOTAL_LB) + ' assumed tare', wide: true });
+    }
     let worst = 0;
     const cellHtml = cells
       .map((c) => {
@@ -8147,7 +8463,7 @@
         const pst = weightCellStatus(c.plan, c.cap);
         worst = Math.max(worst, st.level);
         return (
-          '<div class="trailer-weight-cell' + (st.cls ? ' ' + st.cls : '') + '">' +
+          '<div class="trailer-weight-cell' + (st.cls ? ' ' + st.cls : '') + (c.wide ? ' is-gross' : '') + '">' +
           '<span class="trailer-weight-label">' + escapeHtml(c.label) + '</span>' +
           '<span class="trailer-weight-val">' + escapeHtml(fmtLb(c.live)) + '</span>' +
           '<span class="trailer-weight-cap">' + escapeHtml(c.capTxt) +
@@ -8175,7 +8491,7 @@
       '<div class="trailer-weight-grid">' + cellHtml + '</div>' +
       msgs +
       '<p class="trailer-weight-legend">Green = under 95% of the limit · amber "at target" = 95–100%, filled close to the limit on purpose · red = over.</p>' +
-      '<p class="trailer-weight-why">' + escapeHtml(EQUIP_LONG + ' ' + TP_RULES.section + ' Heaviest section on board now: ' + (live.sectionMaxSec ? 'sec ' + live.sectionMaxSec + ', ' + lbTxt(live.sectionMax) : 'none') + '. ' + SUPPORT_RULE_TEXT + ' Loading from the nose starts front-heavy and evens out as the trailer fills. Balanced = the heavier support carries no more than 25% more than the lighter.') + '</p>' +
+      '<p class="trailer-weight-why">' + escapeHtml(EQUIP_LONG + ' ' + TP_RULES.section + ' Heaviest section on board now: ' + (live.sectionMaxSec ? 'sec ' + live.sectionMaxSec + ', ' + lbTxt(live.sectionMax) : 'none') + '. ' + SUPPORT_RULE_TEXT + ' Loading from the nose starts front-heavy and evens out as the trailer fills. Balanced = the freight on the heavier end carries no more than 25% more than on the lighter end.') + '</p>' +
       '</div>'
     );
   }
@@ -8242,7 +8558,7 @@
     const pct = (ft) => Math.max(0, Math.min(100, (ft / TP.lengthFt) * 100)).toFixed(2) + '%';
     return (
       '<span class="sup-mark sup-front" style="left:' + pct(TP.front.atFt) + '">▲ ' + escapeHtml(TP.front.kind) + '</span>' +
-      '<span class="sup-mark sup-rear" style="left:' + pct(TP.rear.atFt) + '">rear axle ▲</span>'
+      '<span class="sup-mark sup-rear" style="left:' + pct(TP.rear.atFt) + '">' + escapeHtml(REAR_SHORT) + ' ▲</span>'
     );
   }
 
@@ -8264,7 +8580,7 @@
     return (
       '<div class="msv"' + (door ? ' data-cts-expand="' + escapeHtml(String(door)) + '" title="Tap for a bigger trailer view"' : '') +
       ' role="img" aria-label="Side view: ' + TP_SECTIONS + ' sections from nose to tail, Floor, Deck 2 and Deck 3; one block per piece; ' +
-      escapeHtml(TP.front.kind) + ' at ' + TP.front.atFt + ' ft, rear axle at ' + TP.rear.atFt + ' ft">' +
+      escapeHtml(TP.front.kind) + ' at ' + TP.front.atFt + ' ft, ' + escapeHtml(REAR_SHORT) + ' at ' + TP.rear.atFt + ' ft">' +
       '<div class="msv-ends"><span>Nose</span><span>1 block = 1 piece · <b class="msv-key-just">yellow</b> = this piece</span><span>Tail</span></div>' +
       rows +
       '<div class="msv-row msv-suprow"><span class="msv-lvl"></span><span class="msv-supports">' + supportMarkersHtml() + '</span></div>' +
@@ -8400,7 +8716,7 @@
       '</div>' +
       '<div class="trailer-fill-grid">' +
       rowsHtml +
-      '<div class="trailer-fill-row tf-sup-row"><span class="trailer-fill-level">Supports</span>' +
+      '<div class="trailer-fill-row tf-sup-row"><span class="trailer-fill-level" aria-hidden="true"></span>' +
       '<div class="tf-supports">' + supportMarkersHtml() + '</div></div>' +
       sectionWeightRowHtml(list) +
       '</div>' +
@@ -8728,13 +9044,15 @@
     /** @type {Map<string, number>} */
     const doorCounts = new Map();
     (list || []).forEach((a) => {
-      if (!a || a.idle) return;
+      // v57: only forklifts bringing a piece count; the one that just dropped
+      // has left the trailer (it was drawn as a pill and counted twice before)
+      if (!a || a.idle || a.dropping) return;
       const d = String(a.toDoor || '').trim();
       if (d) doorCounts.set(d, (doorCounts.get(d) || 0) + 1);
     });
     const stacked = [];
     doorCounts.forEach((n, d) => {
-      if (n > 1) stacked.push(n + ' forklifts on OUT ' + d);
+      if (n > 1) stacked.push('Rule broken: more than one forklift bringing pieces to OUT ' + d);
     });
     if (stacked.length) {
       banner.className = 'crew-spread-banner is-warn';
@@ -8824,16 +9142,11 @@
         const info = resolveOutTrailerForDoor(d, list);
         const fill = outFillForDoor(d, list);
         const dest = String(info.destination || '').trim();
-        // v53: shorten by whole words (never cut a word in half)
-        let short = dest || 'OUT';
-        if (short.length > 14) {
-          const words = short.split(/\s+/);
-          short = words[0];
-          for (let i = 1; i < words.length && (short + ' ' + words[i]).length <= 14; i++) short += ' ' + words[i];
-        }
-        const label = 'D' + d + (short ? ' · ' + short : '');
+        // v57: city code (same as the map chip), so 3 chips fit per row on a phone
+        const short = shortDestLabel(dest);
+        const label = 'D' + d + (short ? ' ' + short : '');
         // v51: same source as the panel header and the dock wall chip
-        const count = fill.n ? ' · ' + fill.k + '/' + fill.n : '';
+        const count = fill.n ? ' ' + fill.k + '/' + fill.n : '';
         const cls =
           'crew-out-trailer-switch' + (String(d) === active ? ' is-active' : '');
         return (
@@ -8843,7 +9156,7 @@
           escapeHtml(String(d)) +
           '" aria-pressed="' +
           (String(d) === active ? 'true' : 'false') +
-          '">' +
+          '" aria-label="OUT Door ' + escapeHtml(String(d)) + (dest ? ', ' + escapeHtml(dest) : '') + (fill.n ? ', ' + fill.k + ' of ' + fill.n + ' pieces on board' : '') + '">' +
           escapeHtml(label + count) +
           '</button>'
         );
@@ -8940,10 +9253,11 @@
       const tabs = buildTrailerViewTabsHtml(viewMode);
       const weightBanner = buildTrailerWeightBannerHtml(pieces);
       if (viewMode === 'top') {
+        // v57: the grid right under the tabs (it sat below the long weight check, so the tab looked empty)
         diagramHtml =
           tabs +
-          weightBanner +
-          buildTrailerTopDownDiagramHtml(pieces, info.cityFloorOnly, state.crewOutTopDeck);
+          buildTrailerTopDownDiagramHtml(pieces, info.cityFloorOnly, state.crewOutTopDeck) +
+          weightBanner;
       } else if (pieces.length) {
         diagramHtml =
           tabs + buildTrailerFillDiagramHtml(pieces, info.cityFloorOnly) + weightBanner; // v54: side view first
@@ -9032,15 +9346,18 @@
         : a.idle
           ? `${crewOpLabel(a.operator)} waiting`
           : a.dropping
-            ? `${crewOpLabel(a.operator)} just dropped a piece at OUT door ${a.toDoor}`
+            ? `${crewOpLabel(a.operator)} just dropped a piece in the OUT door ${a.toDoor} trailer` +
+              (a.nextDoor ? (String(a.nextDoor) === String(a.toDoor) ? ', and brings its next piece too' : `; next: OUT ${a.nextDoor}`) : '')
             : `${crewOpLabel(a.operator)} picking up at inbound door ${a.fromDoor}, loading OUT door ${a.toDoor}`
     );
     btn.title = btn.getAttribute('aria-label');
     if (!a.dropping) btn.setAttribute('aria-pressed', 'false');
     if (a.dropping) {
-      // v55: one pill "4 here" (the number and the word never overlap)
+      // v57: one pill "FL 4" (same name as the IN-door bubbles); never "4 here",
+      // which read like 4 forklifts in one trailer
       btn.classList.add('is-pill');
-      btn.innerHTML = '<span class="cm-num">' + escapeHtml(String(a.operator)) + '</span><span class="cm-here">here</span>';
+      if (a.nextDoor) btn.setAttribute('data-next', String(a.nextDoor));
+      btn.innerHTML = '<span class="cm-fl">FL</span><span class="cm-num">' + escapeHtml(String(a.operator)) + '</span>';
     } else {
       btn.textContent = String(a.operator);
     }
@@ -9145,11 +9462,7 @@
         ? 'Sample dock: ' + (pullN + outN) + ' doors (' + pullN + ' inbound, ' + outN + ' outbound), as on the map. Type your own count for your dock.'
         : 'Set how many doors your dock has. Empty doors show muted; busy doors light up.';
     }
-    const busyN = activityPull.length;
-    el.crewDockMap.setAttribute(
-      'aria-label',
-      `Dock wall map with ${pullN} inbound doors (${busyN} busy), ${outN} outbound load door${outN === 1 ? '' : 's'}`
-    );
+    // v57: the aria label is set after the doors are drawn, from the doors drawn busy
 
     el.crewFloor.innerHTML = '';
 
@@ -9217,6 +9530,13 @@
     });
 
     el.crewFloor.appendChild(wall);
+    {
+      const busyN = wall.querySelectorAll('.crew-door-cell.has-pull').length;
+      el.crewDockMap.setAttribute(
+        'aria-label',
+        `Dock map: ${pullN} inbound door${pullN === 1 ? '' : 's'} (${busyN} with freight left) facing ${outN} outbound door${outN === 1 ? '' : 's'} across the dock floor`
+      );
+    }
 
     if (orphanOps.length) {
       const orphanRow = document.createElement('div');
@@ -9417,7 +9737,7 @@
       const hasMoves = plan && Array.isArray(plan.moves) && plan.moves.length > 0;
       list = [];
       note = hasMoves
-        ? `Plan ready (${planMovesNormalized(plan).length} moves), not started. No forklifts are moving yet.`
+        ? `Your current plan (${planMovesNormalized(plan).length} moves) is not started. No forklifts are moving yet. The boss demo uses its own sample freight (${BOSS_DEMO_MOVES} moves).`
         : 'No plan yet. Tap Show boss demo.';
     }
 
@@ -10029,9 +10349,16 @@
       return;
     }
     const s = plan.summary || {};
-    const when = plan.createdAt
-      ? DockStorage.formatTimeLocal(plan.createdAt)
-      : '—';
+    // v57: short on a phone tile: "8:38 AM today" (no wrap); other days keep the date
+    let when = plan.createdAt ? DockStorage.formatTimeLocal(plan.createdAt) : '—';
+    try {
+      const dt = plan.createdAt ? new Date(plan.createdAt) : null;
+      if (dt && !isNaN(dt) && dt.toDateString() === new Date().toDateString()) {
+        when = dt.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }) + ' today';
+      }
+    } catch (e) {
+      /* keep the long form */
+    }
     const noteSafe = sanitizePlanNote(s.note || '');
     const unplaced = Array.isArray(s.unplaced) ? s.unplaced : [];
     const packed = s.packedCount != null ? s.packedCount : (plan.moves || []).length;
@@ -10267,7 +10594,7 @@
     // first visit (fresh site data) never has the worker installing while the
     // tour starts. The worker never takes over an open page (no clients.claim).
     const go = () => {
-      navigator.serviceWorker.register('./sw.js?v=56').catch(() => {
+      navigator.serviceWorker.register('./sw.js?v=57').catch(() => {
         /* offline cache optional */
       });
     };
